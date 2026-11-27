@@ -50,7 +50,7 @@ function controlsHtml(m,index){
 function jobHtml(m){
   const j=jobById(m.jobId)||{status:'queued',detail:'Waiting in queue',files:[]};
   const retry=j.status==='failed'?`<button data-retry="${esc(j.id)}">Retry</button>`:'';
-  const again=['completed','failed'].includes(j.status)&&!j.comparison&&!j.sales_prompt?`<button data-start="${esc(m.flow)}">Create another</button>`:'';
+  const again=['completed','failed'].includes(j.status)&&!j.comparison&&!j.sales_prompt&&!j.loading_prompt?`<button data-start="${esc(m.flow)}">Create another</button>`:'';
   const snapshots=(j.files||[]).filter(n=>/\.png$/i.test(n)).map(n=>`<a href="/api/file?name=${encodeURIComponent(n)}&inline=1" target="_blank" rel="noopener"><img class="report-snapshot" src="/api/file?name=${encodeURIComponent(n)}&inline=1" alt="Sales and payment snapshot"></a>`).join('');
   return `<div class="sender">Goldiee ${statusLabel(j.status)}</div><div class="bubble-text">${esc(friendlyDetail(j))}</div><div class="job-files">${(j.files||[]).map(link).join('')}</div>${snapshots}${j.diagnostic?`<details><summary>Technical details</summary><pre>${esc(j.diagnostic)}</pre></details>`:''}<div class="controls control-buttons">${retry}${again}</div>`;
 }
@@ -94,6 +94,16 @@ async function syncJobConversations(){
       }
       continue;
     }
+    if(c.flow==='loading'&&j.status==='completed'){
+      c.context.appliedJobs=c.context.appliedJobs||[];
+      if(!c.context.appliedJobs.includes(j.id)){
+        c.context.appliedJobs.push(j.id);c.context.loadingWaiting=Boolean(j.loading_prompt);
+        c.status=j.loading_prompt?'active':'completed';
+        if(j.loading_prompt)c.messages.push(assistant(j.loading_prompt.multiple?'Select the invoices to load.':'Choose your response.',{type:j.loading_prompt.multiple?'compare_invoices':'choice',controls:true,options:j.loading_prompt.options}));
+        await api('/api/conversations',{action:'save',conversation:c});
+      }
+      continue;
+    }
     if(c.flow==='compare'&&j.status==='completed'){
       c.context.appliedJobs=c.context.appliedJobs||[];
       if(!c.context.appliedJobs.includes(j.id)){
@@ -110,10 +120,11 @@ async function syncJobConversations(){
 
 async function startFlow(flow){
   selectedUpload='';
-  const names={sales:'Sales Report',compare:'Compare Sales',purchase:'Purchase Summary',unloading:'Unloading Slip',stock:'Stock Status',dms:'DMS Stock',challans:'Delivery Challans',files:'Generated Files',connections:'Connection Check'};
+  const names={loading:'Loading Slip',sales:'Sales Report',compare:'Compare Sales',purchase:'Purchase Summary',unloading:'Unloading Slip',stock:'Stock Status',dms:'DMS Stock',challans:'Delivery Challans',files:'Generated Files',connections:'Connection Check'};
   const c=await createConversation(flow,names[flow]||'New conversation',[user(names[flow]||flow)]);
   if(flow==='sales')return askDate('Through which date should I create the monthly sales report? It will start on the first of that month.');
   if(flow==='compare')return append(assistant('Which customer should I look for?',{type:'text_input',controls:true,placeholder:'Customer name'}));
+  if(flow==='loading')return append(assistant('Which customer should I create the loading slip for?',{type:'text_input',controls:true,placeholder:'Customer name'}));
   if(flow==='purchase')return append(assistant('Where should I take the invoice from?',{type:'choice',controls:true,options:[{label:'Gmail',value:'gmail'},{label:'Upload Excel',value:'upload'}]}));
   if(flow==='unloading')return askDate('Which purchase invoice date should I use?');
   if(flow==='challans')return append(assistant('Upload the transport details Excel workbook.',{type:'upload',controls:true,purpose:'challans'}));
@@ -126,6 +137,7 @@ async function askDate(text){await append(assistant(text,{type:'date',controls:t
 async function chooseAnswer(value,label){
   const c=active(),prompt=[...c.messages].reverse().find(m=>m.controls&&!m.disabled);if(!prompt)return;
   disableLastPrompt();await append(user(label));
+  if(c.flow==='loading')return submitLoading(value);
   if(c.flow==='sales'&&prompt.type==='date'){
     c.context.salesCommand=`sales report ${value}`;
     return showConfirmation('sales',[{label:'Period',value:`01-${value.slice(5,7)}-${value.slice(0,4)} to ${displayDate(value)}`},{label:'Company',value:state.settings.company||'Not configured'},{label:'Outputs',value:'Excel and last-two-days PNG snapshot'},{label:'Excluded',value:'Closed Customers and credit notes from sales'}],'Create Sales Report');
@@ -155,7 +167,8 @@ async function selectInvoices(button){
   const c=active();c.context.invoices=checks.map(x=>x.value);c.context.cases=checks.reduce((n,x)=>n+Number(x.dataset.cases),0);disableLastPrompt();
   await append(user(`${checks.length} invoice${checks.length===1?'':'s'} selected`),assistant('Are any billed goods still in the godown?',{type:'choice',controls:true,options:[{label:'None',value:'none'},{label:'Enter bill numbers',value:'bills'}]}));
 }
-async function submitText(form){const value=form.querySelector('textarea').value.trim();if(!value)return;const c=active();disableLastPrompt();if(c.flow==='compare'){c.context.customer=value;await append(user(value));return askDate('Choose the end date. I will include that date and the preceding six days.')}if(c.flow==='unloading'){c.context.bills=value;await append(user(value));return showUnloadingConfirmation()}}
+async function submitText(form){const value=form.querySelector('textarea').value.trim();if(!value)return;const c=active();disableLastPrompt();if(c.flow==='loading'){await append(user(value));return submitLoading(`loading slip ${value}`)}if(c.flow==='compare'){c.context.customer=value;await append(user(value));return askDate('Choose the end date. I will include that date and the preceding six days.')}if(c.flow==='unloading'){c.context.bills=value;await append(user(value));return showUnloadingConfirmation()}}
+async function submitLoading(text){const c=active();c.context.loadingWaiting=false;return enqueue({kind:'loading',conversation_id:c.id,text},'loading')}
 async function submitCompare(text){const c=active();c.context.compareWaiting=false;return enqueue({kind:'compare',conversation_id:c.id,text},'compare')}
 async function submitSales(text,file){const c=active();c.context.salesWaiting=false;return enqueue({kind:'sales',conversation_id:c.id,text,...(file?{file}:{})},'sales')}
 async function showPurchaseConfirmation(){const c=active();return showConfirmation('mail',[{label:'Source',value:'Gmail'},{label:'Email received date',value:displayDate(c.context.date)}],'Create Summaries')}
@@ -170,7 +183,7 @@ async function changeUnloading(section){
   if(section==='bills')return append(assistant('Are any billed goods still in the godown?',{type:'choice',controls:true,options:[{label:'None',value:'none'},{label:'Enter bill numbers',value:'bills'}]}));
 }
 async function makeChanges(){const c=active();disableLastPrompt();await append(user('Make changes'));if(c.flow==='sales')return askDate('Choose a different sales-report end date.');if(c.flow==='unloading')return append(assistant('What would you like to change?',{type:'choice',controls:true,options:[{label:'Date',value:'change:date'},{label:'Purchase invoices',value:'change:invoices'},{label:'Undispatched bills',value:'change:bills'}]}));if(c.flow==='purchase')return startFlow('purchase');return append(assistant('Cancel this operation and choose the action again below.'))}
-async function cancelFlow(){disableLastPrompt();const c=active();if(c.flow==='sales'&&c.context.salesWaiting){await append(user('Cancel'));return submitSales('cancel')}if(c.flow==='compare'&&c.context.compareWaiting){await append(user('Cancel'));return submitCompare('cancel')}c.status='cancelled';await append(user('Cancel'),assistant('Cancelled. No operation was started.'))}
+async function cancelFlow(){disableLastPrompt();const c=active();if(c.flow==='loading'&&c.context.loadingWaiting){await append(user('Cancel'));return submitLoading('cancel')}if(c.flow==='sales'&&c.context.salesWaiting){await append(user('Cancel'));return submitSales('cancel')}if(c.flow==='compare'&&c.context.compareWaiting){await append(user('Cancel'));return submitCompare('cancel')}c.status='cancelled';await append(user('Cancel'),assistant('Cancelled. No operation was started.'))}
 
 async function confirmJob(){
   const c=active(),kind=c.context.pendingKind;disableLastPrompt();await append(user(c.messages.findLast(m=>m.type==='confirm')?.confirmLabel||'Create'));
@@ -202,7 +215,7 @@ async function handleUpload(file){
 function wireDynamic(){
   document.querySelectorAll('[data-sales-town-form]').forEach(f=>f.onsubmit=async e=>{e.preventDefault();const town=f.querySelector('textarea').value.trim();if(!town)return;disableLastPrompt();await append(user(town));await submitSales(town)});
   document.querySelectorAll('[data-sales-refresh]').forEach(b=>b.onclick=async()=>{disableLastPrompt();await append(user('Recheck customers'));await submitSales('refresh')});
-  document.querySelectorAll('[data-compare-select]').forEach(b=>b.onclick=async()=>{const checked=[...b.closest('.bubble').querySelectorAll('.compare-check:checked')];if(!checked.length)return notice('Select at least one invoice.',true);const prompt=[...active().messages].reverse().find(m=>m.controls&&!m.disabled);prompt.selected=checked.map(x=>x.value);disableLastPrompt();await append(user(checked.map(x=>x.value).join(', ')));await submitCompare(checked.map(x=>x.value).join(','))});
+  document.querySelectorAll('[data-compare-select]').forEach(b=>b.onclick=async()=>{const checked=[...b.closest('.bubble').querySelectorAll('.compare-check:checked')];if(!checked.length)return notice('Select at least one invoice.',true);const prompt=[...active().messages].reverse().find(m=>m.controls&&!m.disabled);prompt.selected=checked.map(x=>x.value);disableLastPrompt();await append(user(checked.map(x=>x.value).join(', ')));if(active().flow==='loading')return submitLoading(checked.map(x=>x.value).join(','));await submitCompare(checked.map(x=>x.value).join(','))});
   document.querySelectorAll('[data-start]').forEach(b=>b.onclick=()=>startFlow(b.dataset.start));
   document.querySelectorAll('[data-answer]').forEach(b=>b.onclick=()=>chooseAnswer(b.dataset.answer,b.dataset.label));
   document.querySelectorAll('[data-show-date]').forEach(b=>b.onclick=()=>{b.closest('.controls').querySelector('[data-date-form]').hidden=false;b.hidden=true});
@@ -224,14 +237,18 @@ $('#actions').onclick=e=>{const b=e.target.closest('[data-flow]');if(b)startFlow
 $('#newchat').onclick=()=>{activeId='';renderAll();closeSidebar()};
 $('#composer').onsubmit=async e=>{
  e.preventDefault();const input=$('#message'),value=input.value.trim();if(!value)return;input.value='';
+ if(/^loading\s+slip\s+\S/i.test(value)){await createConversation('loading','Loading Slip',[user(value)]);return submitLoading(value)}
+ if(/^loading\s+slip$/i.test(value))return startFlow('loading');
  if(/^sales\s+report\s/i.test(value)){await createConversation('sales','Sales Report',[user(value)]);return submitSales(value)}
  if(/^sales\s+report$/i.test(value))return startFlow('sales');
  if(/^compare\s/i.test(value)){await createConversation('compare','Compare Sales',[user(value)]);return submitCompare(value)}
  const c=active();
+ if(c?.flow==='loading'&&c.context.loadingWaiting){disableLastPrompt();await append(user(value));return submitLoading(value)}
  if(c?.flow==='sales'&&c.context.salesWaiting){disableLastPrompt();await append(user(value));return submitSales(value)}
  if(c?.flow==='compare'&&c.context.compareWaiting){disableLastPrompt();await append(user(value));return submitCompare(value)}
- if(['compare','sales'].includes(c?.flow)&&c.status==='processing')return notice('Please wait for the current step.',true);
+ if(['compare','sales','loading'].includes(c?.flow)&&c.status==='processing')return notice('Please wait for the current step.',true);
  const p=c&&[...c.messages].reverse().find(m=>m.controls&&!m.disabled);
+ if(c?.flow==='loading'&&p?.type==='text_input'){disableLastPrompt();await append(user(value));return submitLoading(`loading slip ${value}`)}
  if(c?.flow==='compare'&&p?.type==='text_input'){c.context.customer=value;disableLastPrompt();await append(user(value));return askDate('Choose the end date, including the preceding six days.')}
  const flow=parseCommand(value);if(flow)startFlow(flow);else createConversation('chat','Question',[user(value),assistant('Choose an action below to begin.')],{}).then(c=>{c.status='completed';saveActive()});
 };

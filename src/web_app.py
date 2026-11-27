@@ -93,7 +93,7 @@ def run_job(job):
                 last_line = last_line.split(': ', 1)[1]
             raise RuntimeError(last_line)
         result = json.loads(r.stdout.strip().splitlines()[-1])
-        job.update(status='completed', detail=result['message'], files=result.get('files', []), comparison=result.get('comparison'), sales_prompt=result.get('sales_prompt'))
+        job.update(status='completed', detail=result['message'], files=result.get('files', []), comparison=result.get('comparison'), sales_prompt=result.get('sales_prompt'), loading_prompt=result.get('loading_prompt'))
     except Exception as exc:
         job.update(status='failed', detail=str(exc))
     job['finished'] = datetime.now().isoformat(timespec='seconds')
@@ -257,9 +257,9 @@ class Handler(BaseHTTPRequestHandler):
                 SETTINGS.write_text(json.dumps({'company':company}), encoding='utf-8')
                 return self.reply(200, {'ok':True})
             if self.path == '/api/jobs':
-                if data.get('kind') not in {'mail','purchase','unloading','challans','stock','dms','connections','compare','sales'}:
+                if data.get('kind') not in {'mail','purchase','unloading','loading','challans','stock','dms','connections','compare','sales'}:
                     raise ValueError('Unknown action')
-                if data['kind'] in {'compare','sales'}:
+                if data['kind'] in {'compare','sales','loading'}:
                     identifier = str(data.get('conversation_id', ''))
                     if not re.fullmatch(r'[0-9a-f]{32}', identifier) or not (CONVERSATIONS_DIR / (identifier+'.json')).exists():
                         raise ValueError('Invalid conversation')

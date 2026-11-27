@@ -338,3 +338,32 @@ After updating, install dependencies and restart the portal / WhatsApp listener:
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
+
+## Loading Slips
+
+Send `loading slip <party name>`, for example `loading slip new vinayak`, or use
+**Loading Slip** above the message box in the web chat. Select a suggested Tally
+customer, choose one or more invoices from today and the preceding six days, and
+confirm **Create Loading Slip**. Invoice choices show number, date and tax-inclusive
+value. Cancelled/optional invoices and credit notes are excluded. `back` changes the
+invoice selection; `cancel` stops the operation.
+
+Outputs are Excel and a compact, single-page PDF. The party address/contact and large,
+bold invoice numbers appear above a fully bordered table. Every invoice/batch row stays
+separate, even when items repeat. Fractional-case rows come first, alphabetically;
+whole-case rows follow. Cases and actual PCS are taken directly from the voucher,
+including free goods. Whole-case item rows have blank PCS; there is no PCS grand total.
+The cases total is retained. MRP comes only from the voucher's batch UDF, and item
+remarks are preserved as entered.
+
+Item masters are queried **only** for a fractional quantity above one case that needs
+the additional full-case/loose-PCS breakup. The conversion never replaces or validates
+the invoice's original Cases/PCS. If a breakup cannot be calculated, it is marked
+unavailable with a warning, while original quantities remain intact.
+
+The feature is read-only and uses the configured company. Selections are private,
+conversation-scoped, persisted in `data/loading_slips`, and expire after 24 hours.
+Invoice versions are checked before and after rendering. Different invoice addresses,
+missing batch MRP or incomplete voucher exports stop generation. If the complete slip
+cannot fit readably on one page, select fewer invoices; rows are never dropped or
+split across PDF pages. No new dependencies are required for this feature.

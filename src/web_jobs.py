@@ -10,6 +10,12 @@ def execute(data):
     c = load_config()
     kind = data['kind']
     outputs = []
+    if kind == 'loading':
+        from .loading_slip import advance
+        if not data.get('conversation_id'):
+            raise ValueError('Loading slip requires a conversation.')
+        result = advance('web:' + str(data['conversation_id']), str(data.get('text', '')), c)
+        return dict(message=result['message'], files=[Path(p).name for p in result['files']], loading_prompt=result['prompt'])
     if kind == 'sales':
         from .sales_report import advance
         if not data.get('conversation_id'):

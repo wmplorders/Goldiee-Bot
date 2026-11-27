@@ -171,6 +171,23 @@ class WhatsAppEdge:
             is_compare = text.strip().lower().startswith('compare ')
             from .sales_report import has_pending as sales_pending, cancel as cancel_sales
             is_sales = bool(re.match(r'^sales\s+report\s+', text.strip(), re.I))
+            from .loading_slip import has_pending as loading_pending, cancel as cancel_loading
+            is_loading = bool(re.match(r'^loading\s+slip(?:\s|$)', text.strip(), re.I))
+            if is_loading or (loading_pending(scope) and not recognized_command(text)):
+                try:
+                    if is_loading:
+                        self.pending_unloading.pop(chat_name, None)
+                        cancel_sales(scope)
+                        from .sales_compare import cancel_pending
+                        await asyncio.to_thread(cancel_pending, scope)
+                    result = await run_command(text, [], self.config, loading_scope=scope)
+                    await self._send_to_chat_unlocked(chat_name, result.message, result.attachments)
+                except Exception as exc:
+                    await self._send_to_chat_unlocked(chat_name, f'Loading slip: {exc}')
+                self._mark_processed(message_id)
+                continue
+            if recognized_command(text) and loading_pending(scope):
+                await asyncio.to_thread(cancel_loading, scope)
             if is_compare:
                 cancel_sales(scope)
             if is_sales or (sales_pending(scope) and not recognized_command(text)):

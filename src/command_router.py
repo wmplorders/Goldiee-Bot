@@ -39,6 +39,7 @@ def recognized_command(text: str) -> bool:
         or normalized.startswith("unloading slip ")
         or normalized.startswith("compare ")
         or normalized.startswith("sales report ")
+        or normalized == "loading slip" or normalized.startswith("loading slip ")
     )
 
 
@@ -55,8 +56,15 @@ async def run_command(
     undispatched_bills: list[str] | None = None,
     comparison_scope: str | None = None,
     sales_scope: str | None = None,
+    loading_scope: str | None = None,
 ) -> CommandResult:
     normalized = " ".join(text.casefold().split())
+    if normalized == 'loading slip' or normalized.startswith('loading slip ') or loading_scope is not None:
+        if not loading_scope:
+            return CommandResult('Start Loading Slip from a WhatsApp chat or the web interface.')
+        from .loading_slip import advance
+        result = await asyncio.to_thread(advance, loading_scope, text, config)
+        return CommandResult(result['message'], [Path(p) for p in result['files']])
     if normalized.startswith('sales report ') or sales_scope is not None:
         if not sales_scope:
             return CommandResult('Start Sales Report from a WhatsApp chat or the web interface.')
