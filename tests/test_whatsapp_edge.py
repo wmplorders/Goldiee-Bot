@@ -1,4 +1,5 @@
 import os
+import json
 import tempfile
 import unittest
 from datetime import date, datetime
@@ -120,8 +121,31 @@ class WhatsAppBrowserTests(unittest.IsolatedAsyncioTestCase):
             run.assert_awaited_once()
         self.assertEqual(await self.page.evaluate('window.sent'), ['Ready'])
 
+    async def test_read_only_diagnostic_masks_chat_contents(self):
+        from src.whatsapp_diagnostics import capture
+        incoming='''<div class="message-in" data-id="false_987654321"><div class="selectable-text">tally check</div></div>
+        <div class="message-in" data-id="false_123456789"><span class="selectable-text">Private Person 98765</span></div>'''
+        await self.fixture(incoming=incoming)
+        self.bot.config['whatsapp']={'group_name':'Goldiee Automation'}
+        report=await capture(self.bot)
+        encoded=json.dumps(report)
+        self.assertNotIn('Private Person',encoded)
+        self.assertNotIn('98765',encoded)
+        self.assertNotIn('Goldiee Automation',encoded)
+        self.assertTrue(report['adapter_chat_matches_configured_group'])
+        self.assertEqual(report['counts']['incoming'],2)
+        self.assertTrue(any(m['recognized_command'] for m in report['messages']))
+        self.assertFalse(Path(self.bot.config['paths']['state']).exists())
+        self.assertEqual(await self.page.evaluate('window.sent'),[])
+
 
 class GmailDeliveryTests(unittest.TestCase):
+    def test_diagnostic_text_shape(self):
+        from src.whatsapp_diagnostics import text_shape
+        self.assertEqual(text_shape('tally check\n1:01 pm'),'tally check\n0:00 xx')
+        self.assertEqual(text_shape('1. purchase summary'),'0. purchase summary')
+        self.assertNotIn('Secret',text_shape('Secret account 12345'))
+
     def test_gmail_label_only_after_successful_delivery(self):
         from src.gmail_monitor import process_new_messages
         with tempfile.TemporaryDirectory() as tmp:

@@ -70,6 +70,13 @@ notification/files have been sent. A partially successful delivery can be repeat
 retry; this is not an exactly-once messaging guarantee. Gmail authorization errors
 still require attention and are logged separately.
 
+For persistent silent-command failures, stop this bot's listener and close only its
+Edge window, then run `.\.venv\Scripts\python.exe -m src.whatsapp_diagnostics`.
+Open the intended chat and send a fresh `tally check` from another account while it
+captures for 60 seconds. No replies, Gmail scans or processing-state changes occur.
+The JSON in `logs/whatsapp_diagnostics_*.json` contains UI structure and masked command
+detection, not message text, cookies or credentials. Share that file for diagnosis.
+
 For `delivery vouchers`, attach the transport-details Excel to the command message, send it
 shortly before the command in the same chat, or put it in the bot's `uploads` folder. If no
 WhatsApp Excel is available, the bot uses the newest Excel in `uploads`. The bot reads only
