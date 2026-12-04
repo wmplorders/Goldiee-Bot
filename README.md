@@ -55,6 +55,21 @@ sent to the configured `Goldiee Automation` group.
 For `purchase summary`, attach the Excel to the command message or send the Excel shortly
 before the command in the same chat.
 
+If WhatsApp is logged in but commands get no reply, check the listener terminal.
+The adapter supports both legacy editable-div search controls and input-based search,
+and recognises conversation headings without a `title` attribute. It reuses the current
+chat when its exact title is verified and refuses to send when the destination cannot
+be verified. Missing controls print structural diagnostics without chat contents.
+Keep this bot's Edge profile separate from other bots, dismiss any lock/pop-up, and
+send a fresh `tally check` from another WhatsApp account after startup. Existing
+messages in an already-open chat are intentionally baselined rather than replayed.
+
+Transient Gmail-to-WhatsApp delivery failures retry after the configured poll interval
+without stopping the WhatsApp listener. An email is labelled processed only after its
+notification/files have been sent. A partially successful delivery can be repeated on
+retry; this is not an exactly-once messaging guarantee. Gmail authorization errors
+still require attention and are logged separately.
+
 For `delivery vouchers`, attach the transport-details Excel to the command message, send it
 shortly before the command in the same chat, or put it in the bot's `uploads` folder. If no
 WhatsApp Excel is available, the bot uses the newest Excel in `uploads`. The bot reads only

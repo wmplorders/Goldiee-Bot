@@ -1,0 +1,153 @@
+import os
+import tempfile
+import unittest
+from datetime import date, datetime
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from src.whatsapp_edge import WhatsAppEdge, WhatsAppDeliveryError
+from src.command_router import CommandResult
+
+
+@unittest.skipUnless(os.name == 'nt', 'Browser fixture tests use installed Microsoft Edge on Windows')
+class WhatsAppBrowserTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from playwright.async_api import async_playwright
+        self.temp = tempfile.TemporaryDirectory()
+        self.playwright = await async_playwright().start()
+        try:
+            self.browser = await self.playwright.chromium.launch(channel='msedge', headless=True)
+        except Exception as exc:
+            await self.playwright.stop(); self.temp.cleanup()
+            self.skipTest(f'Edge unavailable: {exc}')
+        self.page = await self.browser.new_page(viewport={'width':1280,'height':800})
+        self.bot = WhatsAppEdge({'paths':{'state':str(Path(self.temp.name)/'state.json'), 'downloads':self.temp.name}})
+        self.bot.page = self.page
+
+    async def asyncTearDown(self):
+        if hasattr(self, 'browser'):
+            await self.browser.close(); await self.playwright.stop(); self.temp.cleanup()
+
+    async def fixture(self, title='Goldiee Automation', sidebar='Chats', incoming=''):
+        await self.page.set_content(f'''<div id="side">{sidebar}</div><div id="main">
+        <header><span dir="auto" id="chat-title">{title}</span></header>
+        <section id="messages">{incoming}</section>
+        <footer><span id="composer" contenteditable="true" role="textbox"
+        style="display:block;min-height:30px">KEEP</span></footer></div>
+        <script>window.sent=[];document.querySelector('#composer').addEventListener('keydown',e=>{{
+        if(e.key==='Enter'){{e.preventDefault();window.sent.push(e.target.textContent);e.target.textContent='';}}
+        }});</script>''')
+
+    async def test_current_chat_without_title_attribute_and_non_div_composer(self):
+        await self.fixture()
+        self.assertEqual(await self.bot.current_chat_name(), 'Goldiee Automation')
+        await self.bot._send_to_chat_unlocked('Goldiee Automation', 'Test response')
+        self.assertEqual(await self.page.evaluate('window.sent'), ['Test response'])
+
+    async def test_modern_input_search(self):
+        sidebar = '''<input id="search" type="search" placeholder="Search or start a new chat">
+        <div id="pane-side"><div role="row"><span id="target" title="Goldiee Automation"
+        style="display:none">Goldiee Automation</span></div></div>'''
+        await self.fixture(title='Another chat', sidebar=sidebar)
+        await self.page.evaluate('''() => {
+        document.querySelector('#search').oninput=e=>document.querySelector('#target').style.display=e.target.value==='Goldiee Automation'?'block':'none';
+        document.querySelector('#target').onclick=()=>document.querySelector('#chat-title').textContent='Goldiee Automation';
+        }''')
+        await self.bot._send_to_chat_unlocked('Goldiee Automation', 'Delivered')
+        self.assertEqual(await self.page.evaluate('window.sent'), ['Delivered'])
+
+    async def test_legacy_div_search_and_title_header(self):
+        sidebar = '''<div role="textbox" contenteditable="true" id="search" style="min-height:25px"></div>
+        <div id="pane-side"><span id="target" title="Target" style="display:none">Target</span></div>'''
+        await self.fixture(title='Old', sidebar=sidebar)
+        await self.page.evaluate('''() => {
+        document.querySelector('#chat-title').removeAttribute('dir');document.querySelector('#chat-title').title='Old';
+        document.querySelector('#search').oninput=()=>document.querySelector('#target').style.display='block';
+        document.querySelector('#target').onclick=()=>document.querySelector('#chat-title').title='Target';
+        }''')
+        await self.bot.open_chat('Target')
+        self.assertEqual(await self.bot.current_chat_name(), 'Target')
+
+    async def test_missing_search_never_uses_message_composer(self):
+        await self.fixture(title='Another chat')
+        with self.assertRaisesRegex(RuntimeError, 'chat-list search is unavailable'):
+            await self.bot._send_to_chat_unlocked('Goldiee Automation', 'Must not send')
+        self.assertEqual(await self.page.locator('#composer').inner_text(), 'KEEP')
+        self.assertEqual(await self.page.evaluate('window.sent'), [])
+
+    async def test_wrong_destination_is_not_sent(self):
+        await self.fixture(title='Wrong chat', sidebar='<div id="pane-side"><span title="Goldiee Automation">Goldiee Automation</span></div>')
+        original = self.bot._verify_chat
+        self.bot._verify_chat = lambda name: original(name, timeout=0)
+        with self.assertRaisesRegex(RuntimeError, 'verify the selected'):
+            await self.bot._send_to_chat_unlocked('Goldiee Automation', 'Must not send')
+        self.assertEqual(await self.page.evaluate('window.sent'), [])
+
+    async def test_incoming_command_detected_and_replied_once(self):
+        incoming = '''<div class="message-in" data-id="false_123"><div class="selectable-text">tally check</div></div>
+        <div class="message-out" data-id="true_123"><div class="selectable-text">purchase summary</div></div>'''
+        await self.fixture(incoming=incoming)
+        self.bot.initialized_chats.add('Goldiee Automation')
+        with patch('src.whatsapp_edge.run_command', new_callable=AsyncMock, return_value=CommandResult('Tally connected')) as run:
+            await self.bot._scan_open_chat()
+            await self.bot._scan_open_chat()
+            run.assert_awaited_once()
+            self.assertEqual(run.call_args.args[0], 'tally check')
+        self.assertEqual(await self.page.evaluate('window.sent'), ['Tally connected'])
+
+    async def test_unread_rows_are_not_skipped_as_badges_disappear(self):
+        sidebar = '''<div id="pane-side"><div role="row" id="a"><span data-icon="unread-count">1</span>A</div>
+        <div role="row" id="b"><span data-icon="unread-count">1</span>B</div></div>'''
+        await self.fixture(sidebar=sidebar)
+        await self.page.evaluate('''() => {
+        for(const id of ['a','b'])document.querySelector('#'+id).onclick=e=>{
+        e.currentTarget.querySelector('[data-icon]').remove();document.querySelector('#chat-title').textContent=id;};
+        }''')
+        seen=[]
+        async def scan(**kwargs):seen.append(await self.bot.current_chat_name())
+        self.bot._scan_open_chat=scan
+        await self.bot._scan_unread_chats()
+        self.assertEqual(seen, ['a','b'])
+
+    async def test_startup_ignores_history_but_processes_fresh_incoming(self):
+        incoming='<div class="message-in" data-id="old"><span class="selectable-text">tally check</span></div>'
+        await self.fixture(incoming=incoming)
+        with patch('src.whatsapp_edge.run_command', new_callable=AsyncMock, return_value=CommandResult('Ready')) as run:
+            await self.bot._scan_open_chat()
+            run.assert_not_awaited()
+            await self.page.locator('#messages').evaluate("e=>e.insertAdjacentHTML('beforeend', '<div class=\"message-in\" data-id=\"fresh\"><span class=\"selectable-text\">tally check</span></div>')")
+            await self.bot._scan_open_chat()
+            run.assert_awaited_once()
+        self.assertEqual(await self.page.evaluate('window.sent'), ['Ready'])
+
+
+class GmailDeliveryTests(unittest.TestCase):
+    def test_gmail_label_only_after_successful_delivery(self):
+        from src.gmail_monitor import process_new_messages
+        with tempfile.TemporaryDirectory() as tmp:
+            service=MagicMock()
+            service.users().messages().list().execute.return_value={'messages':[{'id':'mail1'}]}
+            service.users().messages().get().execute.return_value={}
+            cfg={'paths':{'state':str(Path(tmp)/'state.json'),'downloads':tmp,'processed':tmp,'processing_log':str(Path(tmp)/'log.csv')},
+                 'gmail':{'start_date':date.today().isoformat(),'sender':'vendor@example.invalid','processed_label':'Processed','max_email_age_days':3}}
+            with patch('src.gmail_monitor._message_metadata',return_value={'date':datetime.now(),'subject':'Invoice','from':'vendor'}), patch('src.gmail_monitor._download_attachments',return_value=[]), patch('src.gmail_monitor.select_pdfs',return_value=[Path(tmp)/'invoice.pdf']), patch('src.gmail_monitor.select_invoice_excels',return_value=[]):
+                sender=MagicMock(side_effect=WhatsAppDeliveryError('Search unavailable'))
+                with self.assertRaises(WhatsAppDeliveryError):process_new_messages(service,'label',cfg,sender)
+                service.users().messages().modify.assert_not_called()
+                sender.side_effect=None
+                process_new_messages(service,'label',cfg,sender)
+                service.users().messages().modify.assert_called_once()
+
+    def test_gmail_worker_retries_delivery_errors_not_auth_errors(self):
+        from src.bot_runtime import gmail_worker
+        stop=MagicMock();stop.is_set.return_value=False;stop.wait.return_value=False
+        with patch('src.bot_runtime.monitor_gmail',side_effect=[WhatsAppDeliveryError('UI'),None]) as monitor:
+            gmail_worker({'poll_seconds':15},MagicMock(),stop)
+            self.assertEqual(monitor.call_count,2);stop.wait.assert_called_once_with(15)
+        stop.reset_mock()
+        with patch('src.bot_runtime.monitor_gmail',side_effect=ValueError('Authorization failed')) as monitor:
+            gmail_worker({},MagicMock(),stop)
+            monitor.assert_called_once();stop.wait.assert_not_called()
+
+
+if __name__=='__main__':unittest.main()

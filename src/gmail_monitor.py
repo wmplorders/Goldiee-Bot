@@ -126,13 +126,6 @@ def process_new_messages(service, label_id: str, config: dict[str, Any], send_to
                 "output_file": result["output"],
             })
 
-        service.users().messages().modify(
-            userId="me",
-            id=message_id,
-            body={"addLabelIds": [label_id]},
-        ).execute()
-        processed.add(message_id)
-
         attachments = pdfs + outputs
         if attachments:
             invoice_text = ", ".join(invoice_numbers) or metadata["subject"]
@@ -145,6 +138,14 @@ def process_new_messages(service, label_id: str, config: dict[str, Any], send_to
                 whatsapp_message,
                 attachments=attachments,
             )
+
+        # A failed WhatsApp send must remain eligible for the next Gmail scan.
+        service.users().messages().modify(
+            userId="me",
+            id=message_id,
+            body={"addLabelIds": [label_id]},
+        ).execute()
+        processed.add(message_id)
 
     state["processed_message_ids"] = sorted(processed)
     state["skipped_message_ids"] = sorted(skipped)

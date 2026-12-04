@@ -5,7 +5,22 @@ import threading
 
 from .gmail_monitor import monitor_gmail
 from .settings import PROJECT_ROOT
-from .whatsapp_edge import WhatsAppEdge
+from .whatsapp_edge import WhatsAppEdge, WhatsAppDeliveryError
+
+
+def gmail_worker(config, send_gmail_result, stop):
+    while not stop.is_set():
+        try:
+            monitor_gmail(config, PROJECT_ROOT, send_gmail_result)
+            return
+        except WhatsAppDeliveryError as exc:
+            delay = max(15, int(config.get('poll_seconds', 120)))
+            print(f'Gmail WhatsApp delivery failed: {exc}. Retrying in {delay}s; the WhatsApp listener remains running.')
+            if stop.wait(delay):
+                return
+        except Exception as exc:
+            print(f'Gmail monitor is not running: {exc}')
+            return
 
 
 async def run_bot(config: dict) -> None:
@@ -23,22 +38,22 @@ async def run_bot(config: dict) -> None:
     whatsapp = WhatsAppEdge(config)
     await whatsapp.start()
     loop = asyncio.get_running_loop()
+    stop = threading.Event()
 
     def send_gmail_result(message, attachments=()):
         future = asyncio.run_coroutine_threadsafe(
             whatsapp.send_to_chat(config["whatsapp"]["group_name"], message, attachments),
             loop,
         )
-        future.result(timeout=180)
-
-    def gmail_worker():
         try:
-            monitor_gmail(config, PROJECT_ROOT, send_gmail_result)
+            future.result(timeout=180)
         except Exception as exc:
-            print(f"Gmail monitor is not running: {exc}")
+            future.cancel()
+            raise WhatsAppDeliveryError(str(exc)) from exc
 
-    threading.Thread(target=gmail_worker, name="gmail-monitor", daemon=True).start()
+    threading.Thread(target=gmail_worker, args=(config, send_gmail_result, stop), name="gmail-monitor", daemon=True).start()
     try:
         await whatsapp.listen_forever()
     finally:
+        stop.set()
         await whatsapp.close()

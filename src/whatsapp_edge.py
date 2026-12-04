@@ -10,6 +10,10 @@ from .command_router import recognized_command, run_command, uses_excel_attachme
 from .state import load_state, save_state
 
 
+class WhatsAppDeliveryError(RuntimeError):
+    """Delivery failed; Gmail must not acknowledge this notification yet."""
+
+
 class WhatsAppEdge:
     def __init__(self, config: dict):
         self.config = config
@@ -20,6 +24,7 @@ class WhatsAppEdge:
         self.initialized_chats: set[str] = set()
         self.pending_unloading: dict[str, str] = {}
         self.recent_attachments: dict[str, deque[Path]] = defaultdict(lambda: deque(maxlen=10))
+        self._missing_chat_reported = False
 
     async def start(self):
         try:
@@ -32,9 +37,10 @@ class WhatsAppEdge:
             user_data_dir=self.config["whatsapp"]["edge_profile_dir"],
             executable_path=self.config["whatsapp"]["edge_executable"],
             headless=False,
+            viewport={"width": 1280, "height": 800},
             accept_downloads=True,
             downloads_path=self.config["paths"]["downloads"],
-            args=["--disable-blink-features=AutomationControlled"],
+            args=["--disable-blink-features=AutomationControlled", "--window-size=1280,900"],
         )
         self.page = self.context.pages[0] if self.context.pages else await self.context.new_page()
         await self.page.goto("https://web.whatsapp.com/", wait_until="domcontentloaded")
@@ -42,37 +48,100 @@ class WhatsAppEdge:
 
     async def wait_until_ready_or_qr(self):
         assert self.page
-        ready = "#pane-side, div[contenteditable='true'][role='textbox']"
+        ready = "#pane-side:visible, #side:visible, #main footer:visible, [aria-label='Chat list']:visible"
         try:
             await self.page.wait_for_selector(ready, timeout=20000)
         except Exception:
-            print("WhatsApp Web is not logged in. Scan the QR code in Edge; the bot will continue automatically.")
+            print("WhatsApp Web is not ready. Scan the QR code or unlock WhatsApp in the bot's Edge window; the bot will continue automatically.")
             await self.page.wait_for_selector(ready, timeout=0)
+
+    async def _visible(self, selectors):
+        for selector in selectors:
+            matches = self.page.locator(selector)
+            for i in range(min(await matches.count(), 10)):
+                candidate = matches.nth(i)
+                if await candidate.is_visible():
+                    return candidate
+        return None
+
+    async def _chat_result(self, chat_name):
+        title = _css_string(chat_name)
+        for scope in ("#pane-side", "#side", "[aria-label='Chat list']"):
+            match = await self._visible([f'{scope} span[title={title}]'])
+            if match is not None:
+                return match
+            matches = self.page.locator(scope).get_by_text(chat_name, exact=True)
+            if await matches.count() == 1 and await matches.first.is_visible():
+                return matches.first
+        return None
+
+    async def _verify_chat(self, chat_name, timeout=8000):
+        deadline = asyncio.get_running_loop().time() + timeout / 1000
+        while True:
+            if await self.current_chat_name() == chat_name:
+                return
+            if asyncio.get_running_loop().time() >= deadline:
+                raise RuntimeError('Could not verify the selected WhatsApp chat. Nothing was sent; check the chat title in Edge.')
+            await self.page.wait_for_timeout(200)
+
+    async def _ui_summary(self):
+        # Structural diagnostics only: no messages, contact names, cookies or tokens.
+        selectors = {'chat_panels': '#main', 'headers': '#main header', 'sidebars': '#side, #pane-side',
+                     'textboxes': '[role="textbox"]', 'editable_controls': '[contenteditable="true"]',
+                     'inputs': 'input', 'incoming': '.message-in'}
+        return ', '.join([f'{name}={await self.page.locator(selector).count()}' for name, selector in selectors.items()])
 
     async def open_chat(self, chat_name: str):
         assert self.page
         await self.wait_until_ready_or_qr()
-        search = self.page.locator(
-            "div[aria-label='Search input textbox'], "
-            "div[title='Search input textbox'], "
-            "#side div[contenteditable='true'][role='textbox']"
-        ).first
-        if not await search.count():
-            search = self.page.locator("div[contenteditable='true'][role='textbox']").first
-        await search.click()
-        await search.fill(chat_name)
-        await self.page.wait_for_timeout(800)
-        result = self.page.locator(f"#pane-side span[title={_css_string(chat_name)}]").first
-        if await result.count():
+        if await self.current_chat_name() == chat_name:
+            return
+        result = await self._chat_result(chat_name)
+        if result is not None:
             await result.click()
-        else:
-            await self.page.keyboard.press("Enter")
-        await self.page.wait_for_timeout(1200)
+            await self._verify_chat(chat_name)
+            return
+        search_selectors = [
+            '#side [role="textbox"]', '#side input[type="search"]',
+            '#side input[placeholder*="Search" i]', '#side input[aria-label*="Search" i]',
+            '#side [contenteditable="true"]',
+            '[role="textbox"][aria-label*="Search" i]',
+            'input[placeholder*="Search" i]', '[contenteditable="true"][title*="Search" i]',
+        ]
+        search = await self._visible(search_selectors)
+        if search is None:
+            button = await self._visible(['#side button[aria-label*="Search" i]', '#side [role="button"][title*="Search" i]'])
+            if button is not None:
+                await button.click()
+                search = await self._visible(search_selectors)
+        if search is None:
+            raise RuntimeError('WhatsApp chat-list search is unavailable. Show the chat list or unlock WhatsApp in the bot Edge window. '
+                               + await self._ui_summary())
+        await search.fill(chat_name)
+        deadline = asyncio.get_running_loop().time() + 8
+        while result is None and asyncio.get_running_loop().time() < deadline:
+            result = await self._chat_result(chat_name)
+            if result is None:
+                await self.page.wait_for_timeout(200)
+        if result is None:
+            raise RuntimeError(f'WhatsApp chat {chat_name!r} was not found. Nothing was sent. Check its exact name.')
+        await result.click()
+        await self._verify_chat(chat_name)
 
     async def current_chat_name(self) -> str:
         assert self.page
-        title = self.page.locator("header span[title]").first
-        return (await title.get_attribute("title") or "").strip() if await title.count() else ""
+        for selector in (
+            "#main header [data-testid='conversation-info-header-chat-title']",
+            "#main header span[dir='auto']", "#main header span[title]",
+            "[data-testid='conversation-panel-wrapper'] header span[dir='auto']",
+            "main header span[dir='auto']", "header span[title]",
+        ):
+            node = await self._visible([selector])
+            if node is not None:
+                value = ((await node.get_attribute('title')) or (await node.inner_text())).strip()
+                if value:
+                    return value
+        return ''
 
     async def send_to_chat(self, chat_name: str, text: str, attachments: Iterable[str | Path] = ()):
         async with self.ui_lock:
@@ -80,16 +149,20 @@ class WhatsAppEdge:
 
     async def _send_to_chat_unlocked(self, chat_name: str, text: str, attachments: Iterable[str | Path] = ()):
         await self.open_chat(chat_name)
+        await self._verify_chat(chat_name)
         await self.send_message(text, attachments)
 
     async def send_message(self, text: str, attachments: Iterable[str | Path] = ()):
         assert self.page
         await self.wait_until_ready_or_qr()
         if text:
-            box = self.page.locator("footer div[contenteditable='true'][role='textbox']").last
+            box = await self._visible(['#main footer [role="textbox"]', '#main footer [contenteditable="true"]',
+                                       'footer [role="textbox"]', 'footer [contenteditable="true"]'])
+            if box is None:
+                raise RuntimeError('WhatsApp message box is unavailable. Nothing was sent. ' + await self._ui_summary())
             await box.click()
             await box.fill(text)
-            await self.page.keyboard.press("Enter")
+            await box.press("Enter")
         for attachment in attachments:
             await self.send_file(attachment)
 
@@ -126,12 +199,14 @@ class WhatsAppEdge:
     async def _scan_unread_chats(self):
         assert self.page
         unread = self.page.locator(
-            "#pane-side span[data-icon='unread-count'], "
-            "#pane-side [aria-label*='unread message' i]"
+            "#pane-side [data-icon='unread-count'], #side [data-icon='unread-count'], "
+            "#pane-side [aria-label*='unread message' i], #side [aria-label*='unread message' i]"
         )
         count = await unread.count()
         for index in range(min(count, 20)):
-            marker = unread.nth(index)
+            if not await unread.count():
+                break
+            marker = unread.first
             row = marker.locator("xpath=ancestor::div[@role='row'][1]")
             if not await row.count():
                 row = marker.locator("xpath=ancestor::div[@role='listitem'][1]")
@@ -141,13 +216,19 @@ class WhatsAppEdge:
                 await row.click()
                 await self.page.wait_for_timeout(700)
                 await self._scan_open_chat(process_existing=True)
+            else:
+                break
 
     async def _scan_open_chat(self, process_existing: bool = False):
         assert self.page
         chat_name = await self.current_chat_name()
         if not chat_name:
+            if not self._missing_chat_reported:
+                print('WhatsApp: no open conversation could be identified. Open the intended chat in Edge. ' + await self._ui_summary())
+                self._missing_chat_reported = True
             return
-        incoming = self.page.locator("div.message-in")
+        self._missing_chat_reported = False
+        incoming = self.page.locator(".message-in")
         count = await incoming.count()
         if chat_name not in self.initialized_chats and not process_existing:
             for index in range(max(0, count - 30), count):
@@ -270,7 +351,7 @@ class WhatsAppEdge:
         return f"{chat_name}:{prefix}:{index}"
 
     async def _message_text(self, message) -> str:
-        selectable = message.locator("span.selectable-text").all_inner_texts()
+        selectable = message.locator(".selectable-text").all_inner_texts()
         parts = await selectable
         if parts:
             return "\n".join(part.strip() for part in parts if part.strip())
