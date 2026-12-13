@@ -88,9 +88,12 @@ async def run(seconds=60):
         report['git_version'] = 'unavailable'
     output = Path(bot.config['paths']['logs']) / f'whatsapp_diagnostics_{stamp}.json'
     print('READ-ONLY DIAGNOSTIC: Gmail and the command listener will NOT run.',flush=True)
-    print('Open Goldiee Automation in the Edge window, then send a fresh tally check from the other account.',flush=True)
+    print('The configured group will open automatically in the bot-controlled Edge tab. '
+          'Send a fresh tally check from the other account in that group.',flush=True)
     try:
         await bot.start()
+        report['startup_chat_opened'] = bot.startup_chat_opened
+        report['controlled_tab_visibility'] = await bot.page.evaluate('document.visibilityState')
         print(f'Capturing for {seconds} seconds. No reply is expected during this diagnostic.',flush=True)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + seconds

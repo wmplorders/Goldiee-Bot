@@ -25,6 +25,7 @@ class WhatsAppEdge:
         self.pending_unloading: dict[str, str] = {}
         self.recent_attachments: dict[str, deque[Path]] = defaultdict(lambda: deque(maxlen=10))
         self._missing_chat_reported = False
+        self.startup_chat_opened = False
 
     async def start(self):
         try:
@@ -42,9 +43,30 @@ class WhatsAppEdge:
             downloads_path=self.config["paths"]["downloads"],
             args=["--disable-blink-features=AutomationControlled", "--window-size=1280,900"],
         )
-        self.page = self.context.pages[0] if self.context.pages else await self.context.new_page()
-        await self.page.goto("https://web.whatsapp.com/", wait_until="domcontentloaded")
+        # Do not silently control an old/background tab while the user sees another tab.
+        self.page = next((p for p in self.context.pages if p.url.startswith('https://web.whatsapp.com/')), None)
+        if self.page is None:
+            self.page = next((p for p in self.context.pages if p.url == 'about:blank'), None)
+            self.page = self.page if self.page is not None else await self.context.new_page()
+            await self.page.goto("https://web.whatsapp.com/", wait_until="domcontentloaded")
+        await self.page.bring_to_front()
         await self.wait_until_ready_or_qr()
+        self.startup_chat_opened = await self._open_start_chat()
+
+    async def _open_start_chat(self):
+        group = self.config.get('whatsapp', {}).get('group_name', '').strip()
+        if not group:
+            print('WhatsApp: no notification group is configured. Open an intended chat in the bot-controlled tab.', flush=True)
+            return False
+        try:
+            await self.open_chat(group)
+        except Exception as exc:
+            print(f'WhatsApp: could not open the configured group automatically: {exc}. '
+                  'Use the WhatsApp tab brought to the front by this bot; open the group there.', flush=True)
+            return False
+        print('WhatsApp: configured group opened and verified in the bot-controlled tab. '
+              'Send a NEW command from another account after the listener is running.', flush=True)
+        return True
 
     async def wait_until_ready_or_qr(self):
         assert self.page

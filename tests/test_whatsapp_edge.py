@@ -57,6 +57,34 @@ class WhatsAppBrowserTests(unittest.IsolatedAsyncioTestCase):
         await self.bot._send_to_chat_unlocked('Goldiee Automation', 'Delivered')
         self.assertEqual(await self.page.evaluate('window.sent'), ['Delivered'])
 
+    async def test_startup_opens_group_from_intro_screen_with_input_search(self):
+        # Mirrors the submitted diagnostic: intro panel, input textbox, no #main/messages.
+        self.bot.config['whatsapp']={'group_name':'Goldiee Automation'}
+        await self.page.set_content('''<div id="side"><input type="text" role="textbox" aria-label="Search" id="search">
+        <div id="pane-side"><span title="Goldiee Automation" id="target" style="display:none">Goldiee Automation</span></div></div>
+        <section data-testid="intro-panel">Welcome</section><script>
+        document.querySelector('#search').oninput=e=>document.querySelector('#target').style.display=e.target.value==='Goldiee Automation'?'block':'none';
+        document.querySelector('#target').onclick=()=>{document.querySelector('[data-testid="intro-panel"]').remove();
+        document.body.insertAdjacentHTML('beforeend','<div id="main"><header><span dir="auto">Goldiee Automation</span></header><section id="messages"></section><footer><span contenteditable="true" role="textbox" id="composer" style="display:block;min-height:30px"></span></footer></div>');
+        window.sent=[];document.querySelector('#composer').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();window.sent.push(e.target.textContent);}};};
+        </script>''')
+        self.assertFalse(await self.bot.current_chat_name())
+        self.assertTrue(await self.bot._open_start_chat())
+        self.assertEqual(await self.bot.current_chat_name(),'Goldiee Automation')
+        await self.bot._scan_open_chat()
+        await self.page.locator('#messages').evaluate("e=>e.innerHTML='<div class=\"message-in\" data-id=\"fresh-intro\"><span class=\"selectable-text\">tally check</span></div>'")
+        with patch('src.whatsapp_edge.run_command',new_callable=AsyncMock,return_value=CommandResult('Ready')) as run:
+            await self.bot._scan_open_chat()
+            run.assert_awaited_once()
+        self.assertEqual(await self.page.evaluate('window.sent'),['Ready'])
+
+    async def test_startup_reports_failed_navigation_without_sending(self):
+        await self.fixture()
+        self.bot.config['whatsapp']={'group_name':'Missing Group'}
+        with patch.object(self.bot,'open_chat',new_callable=AsyncMock,side_effect=RuntimeError('Not found')):
+            self.assertFalse(await self.bot._open_start_chat())
+        self.assertEqual(await self.page.evaluate('window.sent'),[])
+
     async def test_legacy_div_search_and_title_header(self):
         sidebar = '''<div role="textbox" contenteditable="true" id="search" style="min-height:25px"></div>
         <div id="pane-side"><span id="target" title="Target" style="display:none">Target</span></div>'''

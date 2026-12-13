@@ -57,6 +57,7 @@ before the command in the same chat.
 
 If WhatsApp is logged in but commands get no reply, check the listener terminal.
 The adapter supports both legacy editable-div search controls and input-based search,
+brings its controlled WhatsApp tab to the front, automatically opens the configured group,
 and recognises conversation headings without a `title` attribute. It reuses the current
 chat when its exact title is verified and refuses to send when the destination cannot
 be verified. Missing controls print structural diagnostics without chat contents.
@@ -79,7 +80,7 @@ updates so one worker cannot overwrite the other's processed-message IDs.
 
 For persistent silent-command failures, stop this bot's listener and close only its
 Edge window, then run `.\.venv\Scripts\python.exe -m src.whatsapp_diagnostics`.
-Open the intended chat and send a fresh `tally check` from another account while it
+The configured group opens automatically in the controlled tab. Send a fresh `tally check` from another account while it
 captures for 60 seconds. No replies, Gmail scans or processing-state changes occur.
 The JSON in `logs/whatsapp_diagnostics_*.json` contains UI structure and masked command
 detection, not message text, cookies or credentials. Share that file for diagnosis.
