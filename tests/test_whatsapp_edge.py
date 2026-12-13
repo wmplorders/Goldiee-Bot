@@ -248,6 +248,115 @@ class WhatsAppBrowserTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(run.call_args.args[0], 'tally check')
         self.assertEqual(await self.page.evaluate('window.sent'), ['Connected'])
 
+    async def upload_fixture(self, chooser=False):
+        await self.fixture()
+        await self.page.evaluate('''chooser=>{
+          window.uploaded=[];window.fileSent=0;window.textSend=0;
+          document.querySelector('#main footer').insertAdjacentHTML('beforeend',
+            '<button aria-label="Attach files" id="attach">+</button><button aria-label="Send" id="text-send">Text send</button>');
+          document.querySelector('#text-send').onclick=()=>window.textSend++;
+          const preview=input=>{
+            window.uploaded.push(input.files[0].name);
+            document.body.insertAdjacentHTML('beforeend','<div role="dialog" id="preview"><button aria-label="Send" id="file-send"><svg data-icon="wds-ic-send-filled"></svg></button></div>');
+            document.querySelector('#file-send').onclick=()=>{
+              window.fileSent++;
+              const row=document.createElement('div');row.className='message-out';row.dataset.id='true_file_'+window.fileSent;
+              row.textContent=input.files[0].name;document.querySelector('#messages').append(row);
+              document.querySelector('#preview').remove();
+            };
+          };
+          document.querySelector('#attach').onclick=()=>{
+            if(chooser){
+              document.body.insertAdjacentHTML('beforeend','<button id="document-menu">Document</button>');
+              document.querySelector('#document-menu').onclick=()=>{
+                const input=document.createElement('input');input.type='file';input.style.display='none';
+                input.onchange=()=>preview(input);document.body.append(input);input.click();
+              };
+            }else{
+              document.body.insertAdjacentHTML('beforeend','<input type="file" accept="*" id="document-input" style="display:none"><input type="file" accept="image/*,video/mp4" id="wrong-media" style="display:none">');
+              document.querySelector('#document-input').onchange=e=>preview(e.target);
+              document.querySelector('#wrong-media').onchange=()=>{throw Error('Wrong file input selected')};
+            }
+          };
+        }''', chooser)
+        path = Path(self.temp.name) / 'DMS Stock.xlsx'
+        path.write_bytes(b'upload fixture')
+        return path
+
+    async def test_document_upload_uses_document_input_and_modern_preview_send(self):
+        path = await self.upload_fixture()
+        await self.bot.send_message('DMS stock created with 739 rows.', [path])
+        self.assertEqual(await self.page.evaluate('window.uploaded'), ['DMS Stock.xlsx'])
+        self.assertEqual(await self.page.evaluate('window.fileSent'), 1)
+        self.assertEqual(await self.page.evaluate('window.textSend'), 0)
+        self.assertEqual(await self.page.evaluate('window.sent'), ['DMS stock created with 739 rows.'])
+
+    async def test_document_menu_file_chooser_is_supported(self):
+        path = await self.upload_fixture(chooser=True)
+        await self.bot.send_file(path)
+        self.assertEqual(await self.page.evaluate('window.uploaded'), ['DMS Stock.xlsx'])
+        self.assertEqual(await self.page.evaluate('window.fileSent'), 1)
+
+    async def test_attachment_failure_does_not_announce_success(self):
+        await self.fixture()
+        with patch.object(self.bot, 'send_file', new_callable=AsyncMock,
+                          side_effect=WhatsAppDeliveryError('Upload failed')):
+            with self.assertRaisesRegex(WhatsAppDeliveryError, 'Upload failed'):
+                await self.bot.send_message('DMS stock created.', ['file.xlsx'])
+        self.assertEqual(await self.page.evaluate('window.sent'), [])
+
+    async def test_attachment_preview_never_uses_text_composer_send(self):
+        await self.fixture()
+        await self.page.locator('#main footer').evaluate('''e=>e.insertAdjacentHTML('beforeend',
+          '<button aria-label="Send"><span data-icon="send"></span></button>')''')
+        with self.assertRaisesRegex(RuntimeError, 'preview Send'):
+            await self.bot._attachment_send_control(timeout=0)
+
+    async def test_existing_outgoing_filename_is_not_delivery_confirmation(self):
+        await self.fixture(incoming='<div class="message-out" data-id="true_old">DMS Stock.xlsx</div>')
+        previous = await self.bot._outgoing_attachment_rows()
+        with self.assertRaisesRegex(RuntimeError, 'new outgoing attachment'):
+            await self.bot._confirm_attachment(previous, 'DMS Stock.xlsx', False, timeout=0)
+
+    async def test_missing_file_never_opens_attach_menu(self):
+        await self.fixture()
+        with self.assertRaisesRegex(WhatsAppDeliveryError, 'file is missing'):
+            await self.bot.send_file(Path(self.temp.name) / 'missing.xlsx')
+        self.assertEqual(await self.page.evaluate('window.sent'), [])
+
+    async def test_new_modern_document_row_with_split_filename_confirms(self):
+        await self.modern_fixture()
+        await self.add_modern('old-doc', 'DMS Stock.xlsx', 'right')
+        previous = await self.bot._outgoing_attachment_rows()
+        await self.add_modern('new-doc', 'DMS Stock\n.xlsx', 'right')
+        await self.bot._confirm_attachment(previous, 'DMS Stock.xlsx', False, timeout=0)
+
+    async def test_png_uses_media_input_and_confirms_outgoing_image(self):
+        await self.fixture()
+        path = Path(self.temp.name) / 'snapshot.png'
+        path.write_bytes(b'image upload fixture')
+        await self.page.evaluate('''()=>{
+          window.imageUploads=0;
+          document.querySelector('#main footer').insertAdjacentHTML('beforeend',
+            '<button aria-label="Attach files" id="attach">+</button>');
+          document.querySelector('#attach').onclick=()=>{
+            document.body.insertAdjacentHTML('beforeend',
+              '<input type="file" id="doc" accept="*"><input type="file" id="image" accept="image/*,video/mp4">');
+            document.querySelector('#doc').onchange=()=>{throw Error('Wrong document input')};
+            document.querySelector('#image').onchange=()=>{
+              window.imageUploads++;
+              document.body.insertAdjacentHTML('beforeend','<div role="dialog" id="preview"><button aria-label="Send image" id="send-image">Send</button></div>');
+              document.querySelector('#send-image').onclick=()=>{
+                document.querySelector('#messages').insertAdjacentHTML('beforeend',
+                  '<div class="message-out" data-id="true_image"><img src="blob:fixture"></div>');
+                document.querySelector('#preview').remove();
+              };
+            };
+          };
+        }''')
+        await self.bot.send_file(path)
+        self.assertEqual(await self.page.evaluate('window.imageUploads'), 1)
+
     async def test_modern_history_is_baselined_then_new_command_processed(self):
         await self.modern_fixture()
         await self.add_modern('old','purchase summary')

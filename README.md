@@ -98,6 +98,15 @@ notification/files have been sent. A partially successful delivery can be repeat
 retry; this is not an exactly-once messaging guarantee. Gmail authorization errors
 still require attention and are logged separately.
 
+File replies upload attachments before announcing success. Document upload inputs
+are selected by accepted file type, not whichever input happens to be last on the
+page; the Document file-chooser menu is also supported. Preview Send is kept separate
+from text-composer Send. The bot waits for a new outgoing attachment row and logs
+`WhatsApp attachment queued in chat: <filename>`; this confirms local chat submission,
+not delivery/read acknowledgement from the recipient. If submission cannot be
+confirmed, it reports the filename and keeps the generated file in the web portal.
+Check the chat before retrying an uncertain send, since a delayed upload might arrive.
+
 Automatic Gmail scans use the recent age-eligibility window, not the entire historical
 `start_date` backlog. The configured start date remains a lower bound. Any older emails
 returned at the boundary are skipped; one grouped notice is sent after eligible invoices,

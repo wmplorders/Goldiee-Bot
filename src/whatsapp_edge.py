@@ -181,6 +181,9 @@ class WhatsAppEdge:
     async def send_message(self, text: str, attachments: Iterable[str | Path] = ()):
         assert self.page
         await self.wait_until_ready_or_qr()
+        # Do not announce success before the files have appeared in the outgoing chat.
+        for attachment in attachments:
+            await self.send_file(attachment)
         if text:
             box = await self._visible(['#main footer [role="textbox"]', '#main footer [contenteditable="true"]',
                                        'footer [role="textbox"]', 'footer [contenteditable="true"]'])
@@ -189,25 +192,136 @@ class WhatsAppEdge:
             await box.click()
             await box.fill(text)
             await box.press("Enter")
-        for attachment in attachments:
-            await self.send_file(attachment)
 
     async def send_file(self, path: str | Path):
         assert self.page
-        path = str(Path(path).resolve())
-        attach = self.page.locator(
-            "button[title='Attach'], button[aria-label='Attach'], span[data-icon='plus'], span[data-icon='clip']"
-        ).first
-        await attach.click()
-        file_input = self.page.locator("input[type='file']").last
-        if Path(path).suffix.lower() == '.png':
-            image_input = self.page.locator("input[type='file'][accept*='image']")
-            if await image_input.count():
-                file_input = image_input.first
-        await file_input.set_input_files(path)
-        await self.page.wait_for_timeout(1000)
-        await self.page.locator("span[data-icon='send']").last.click()
-        await self.page.wait_for_timeout(1500)
+        path = Path(path).resolve()
+        if not path.is_file():
+            raise WhatsAppDeliveryError(f'Attachment file is missing: {path.name}.')
+        chat = await self.current_chat_name()
+        if not chat:
+            raise WhatsAppDeliveryError('Cannot verify the attachment destination.')
+        previous = await self._outgoing_attachment_rows()
+        image = path.suffix.lower() == '.png'
+        try:
+            attach = await self._visible([
+                '#main footer button[aria-label*="Attach" i]',
+                '#main footer [role="button"][aria-label*="Attach" i]',
+                '#main footer [title*="Attach" i]',
+                '#main footer [data-icon="plus"]', '#main footer [data-icon="plus-rounded"]',
+                '#main footer [data-icon="clip"]',
+            ])
+            if attach is None:
+                raise RuntimeError('Attachment button is unavailable.')
+            await attach.click()
+            file_input = await self._attachment_input(image)
+            if file_input is None:
+                label = re.compile(r'^(?:Photos?\s*(?:&|and)\s*videos?)$' if image else r'^Document$', re.I)
+                menu = self.page.get_by_text(label, exact=True)
+                await menu.first.wait_for(state='visible', timeout=10000)
+                visible = [menu.nth(i) for i in range(await menu.count()) if await menu.nth(i).is_visible()]
+                if len(visible) != 1:
+                    raise RuntimeError('Cannot uniquely identify the document/media upload control.')
+                async with self.page.expect_file_chooser(timeout=10000) as chooser:
+                    await visible[0].click()
+                await (await chooser.value).set_files(str(path))
+            else:
+                await file_input.set_input_files(str(path))
+            send = await self._attachment_send_control()
+            await self._verify_chat(chat)
+            await send.click()
+            await self._confirm_attachment(previous, path.name, image)
+            print(f'WhatsApp attachment queued in chat: {path.name}', flush=True)
+        except Exception as exc:
+            print(f'WhatsApp attachment failed: {path.name}: {exc}', flush=True)
+            # Release a failed preview/menu so the listener can report the problem in chat.
+            try:
+                await self.page.keyboard.press('Escape')
+            except Exception:
+                pass
+            raise WhatsAppDeliveryError(
+                f'WhatsApp attachment delivery could not be confirmed for {path.name}. '
+                f'The file remains available in the web portal / generated files. Details: {exc}'
+            ) from exc
+
+    async def _attachment_input(self, image):
+        # File inputs are intentionally hidden. Select by accepted type, never DOM order.
+        inputs = self.page.locator('input[type="file"]')
+        candidates, unrestricted = [], []
+        for i in range(await inputs.count()):
+            node = inputs.nth(i)
+            accept = (await node.get_attribute('accept') or '').strip().lower()
+            types = [part.strip() for part in accept.split(',') if part.strip()]
+            media_only = bool(types) and all(t.startswith(('image/', 'video/')) for t in types)
+            if not image and accept in {'', '*', '*/*'}:
+                unrestricted.append(node)
+            elif (image and media_only and any(t.startswith('image/') for t in types)) or (
+                not image and any(t.startswith(('application/', 'text/')) or t in {'.xlsx', '.xls', '.pdf', '.csv'} for t in types)
+            ):
+                candidates.append(node)
+        if unrestricted:
+            candidates = unrestricted
+        return candidates[0] if len(candidates) == 1 else None
+
+    async def _attachment_send_control(self, timeout=15000):
+        deadline = asyncio.get_running_loop().time() + timeout / 1000
+        while True:
+            controls = self.page.locator(
+                'button[aria-label="Send" i], [role="button"][aria-label="Send" i], '
+                'button[aria-label^="Send " i], [role="button"][aria-label^="Send " i], '
+                'button[title="Send" i], [role="button"][title="Send" i], '
+                '[data-icon="send"], [data-icon="wds-ic-send-filled"]'
+            )
+            candidates = {}
+            for i in range(await controls.count()):
+                node = controls.nth(i)
+                if not await node.is_visible():
+                    continue
+                # The ordinary text composer Send must never be mistaken for preview Send.
+                valid = await node.evaluate('''e=>!e.closest('#main footer,[data-testid^="conv-msg-"],.message-in,.message-out')''')
+                if not valid:
+                    continue
+                button = node.locator('xpath=ancestor-or-self::*[self::button or @role="button"][1]')
+                target = button.first if await button.count() else node
+                key = await target.evaluate('''e=>{const path=[];for(let n=e;n.parentElement;n=n.parentElement)
+                    path.unshift([...n.parentElement.children].indexOf(n));return path.join('.')}''')
+                candidates[key] = target
+            if len(candidates) == 1:
+                return next(iter(candidates.values()))
+            if asyncio.get_running_loop().time() >= deadline:
+                raise RuntimeError('Attachment preview Send control is missing or ambiguous.')
+            await self.page.wait_for_timeout(200)
+
+    async def _outgoing_attachment_rows(self):
+        rows = self.page.locator('#main [data-testid^="conv-msg-"], #main .message-out')
+        result = {}
+        for i in range(max(0, await rows.count()-40), await rows.count()):
+            row = rows.nth(i)
+            if (await self._message_direction(row))['direction'] == 'outgoing':
+                key = await self._message_id(row, 'attachment', i)
+                result[key] = row
+        return result
+
+    async def _confirm_attachment(self, previous, filename, image, timeout=30000):
+        deadline = asyncio.get_running_loop().time() + timeout / 1000
+        while True:
+            rows = await self._outgoing_attachment_rows()
+            for key, row in rows.items():
+                if key in previous:
+                    continue
+                text = await row.inner_text()
+                labels = await row.locator('[title], [aria-label], [download]').evaluate_all(
+                    "nodes=>nodes.flatMap(e=>['title','aria-label','download'].map(a=>e.getAttribute(a)||''))"
+                )
+                matches_name = any(re.sub(r'\s+', '', filename) in re.sub(r'\s+', '', value)
+                                   for value in [text, *labels])
+                if matches_name or (image and await row.locator('img[src^="blob:"]').count()):
+                    if await row.locator('[data-icon="msg-error"], [data-icon="alert-error"]').count():
+                        raise RuntimeError('WhatsApp marked the attachment as failed.')
+                    return
+            if asyncio.get_running_loop().time() >= deadline:
+                raise RuntimeError('The file did not appear as a new outgoing attachment; please check Edge.')
+            await self.page.wait_for_timeout(250)
 
     async def listen_forever(self):
         assert self.page
