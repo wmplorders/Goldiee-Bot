@@ -202,7 +202,6 @@ class WhatsAppEdge:
         if not chat:
             raise WhatsAppDeliveryError('Cannot verify the attachment destination.')
         previous = await self._outgoing_attachment_rows()
-        image = path.suffix.lower() == '.png'
         try:
             attach = await self._visible([
                 '#main footer button[aria-label*="Attach" i]',
@@ -214,14 +213,16 @@ class WhatsAppEdge:
             if attach is None:
                 raise RuntimeError('Attachment button is unavailable.')
             await attach.click()
-            file_input = await self._attachment_input(image)
+            # Reports must retain their original bytes and resolution. In particular,
+            # image/* can be a sticker input, not the Photos & Videos picker.
+            file_input = await self._attachment_input()
             if file_input is None:
-                label = re.compile(r'^(?:Photos?\s*(?:&|and)\s*videos?)$' if image else r'^Document$', re.I)
+                label = re.compile(r'^Document$', re.I)
                 menu = self.page.get_by_text(label, exact=True)
                 await menu.first.wait_for(state='visible', timeout=10000)
                 visible = [menu.nth(i) for i in range(await menu.count()) if await menu.nth(i).is_visible()]
                 if len(visible) != 1:
-                    raise RuntimeError('Cannot uniquely identify the document/media upload control.')
+                    raise RuntimeError('Cannot uniquely identify the document upload control.')
                 async with self.page.expect_file_chooser(timeout=10000) as chooser:
                     await visible[0].click()
                 await (await chooser.value).set_files(str(path))
@@ -230,7 +231,7 @@ class WhatsAppEdge:
             send = await self._attachment_send_control()
             await self._verify_chat(chat)
             await send.click()
-            await self._confirm_attachment(previous, path.name, image)
+            await self._confirm_attachment(previous, path.name)
             print(f'WhatsApp attachment queued in chat: {path.name}', flush=True)
         except Exception as exc:
             print(f'WhatsApp attachment failed: {path.name}: {exc}', flush=True)
@@ -244,7 +245,7 @@ class WhatsAppEdge:
                 f'The file remains available in the web portal / generated files. Details: {exc}'
             ) from exc
 
-    async def _attachment_input(self, image):
+    async def _attachment_input(self):
         # File inputs are intentionally hidden. Select by accepted type, never DOM order.
         inputs = self.page.locator('input[type="file"]')
         candidates, unrestricted = [], []
@@ -252,12 +253,9 @@ class WhatsAppEdge:
             node = inputs.nth(i)
             accept = (await node.get_attribute('accept') or '').strip().lower()
             types = [part.strip() for part in accept.split(',') if part.strip()]
-            media_only = bool(types) and all(t.startswith(('image/', 'video/')) for t in types)
-            if not image and accept in {'', '*', '*/*'}:
+            if accept in {'', '*', '*/*'}:
                 unrestricted.append(node)
-            elif (image and media_only and any(t.startswith('image/') for t in types)) or (
-                not image and any(t.startswith(('application/', 'text/')) or t in {'.xlsx', '.xls', '.pdf', '.csv'} for t in types)
-            ):
+            elif any(t.startswith(('application/', 'text/')) or t in {'.xlsx', '.xls', '.pdf', '.csv'} for t in types):
                 candidates.append(node)
         if unrestricted:
             candidates = unrestricted
@@ -302,7 +300,7 @@ class WhatsAppEdge:
                 result[key] = row
         return result
 
-    async def _confirm_attachment(self, previous, filename, image, timeout=30000):
+    async def _confirm_attachment(self, previous, filename, timeout=30000):
         deadline = asyncio.get_running_loop().time() + timeout / 1000
         while True:
             rows = await self._outgoing_attachment_rows()
@@ -315,7 +313,7 @@ class WhatsAppEdge:
                 )
                 matches_name = any(re.sub(r'\s+', '', filename) in re.sub(r'\s+', '', value)
                                    for value in [text, *labels])
-                if matches_name or (image and await row.locator('img[src^="blob:"]').count()):
+                if matches_name:
                     if await row.locator('[data-icon="msg-error"], [data-icon="alert-error"]').count():
                         raise RuntimeError('WhatsApp marked the attachment as failed.')
                     return

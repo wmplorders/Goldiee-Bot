@@ -106,6 +106,9 @@ from text-composer Send. The bot waits for a new outgoing attachment row and log
 not delivery/read acknowledgement from the recipient. If submission cannot be
 confirmed, it reports the filename and keeps the generated file in the web portal.
 Check the chat before retrying an uncertain send, since a delayed upload might arrive.
+PNG reports are sent through Document upload as original files, not through photo or
+sticker inputs. Open/download the PNG attachment for the same resolution as the web
+portal; the chat thumbnail is only a preview. The bot does not resize or recompress it.
 
 Automatic Gmail scans use the recent age-eligibility window, not the entire historical
 `start_date` backlog. The configured start date remains a lower bound. Any older emails

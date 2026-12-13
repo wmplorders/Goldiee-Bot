@@ -105,7 +105,8 @@ def _finish(state,config,registry):
         f"{sum(v=='Closed Customers' for v in excluded.values())} Closed Customers excluded. "
         f"{sum(v!='Closed Customers' for v in excluded.values())} non-customer tax ledger(s) excluded.\n"
         f"{payload['counts'].get('credit_notes_ignored_in_sales',0)} credit notes excluded from sales; actual closing balances include all ledger adjustments.\n"
-        'Snapshot shows the final date and preceding calendar date. Excel and PNG attached. All customer balances reconciled.')
+        'Snapshot shows the final date and preceding calendar date. Excel and original-resolution PNG attached. '
+        'On WhatsApp, open the PNG document to zoom/share the full-quality image. All customer balances reconciled.')
 
 
 @serialized

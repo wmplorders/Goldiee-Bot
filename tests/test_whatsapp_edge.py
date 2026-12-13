@@ -316,7 +316,7 @@ class WhatsAppBrowserTests(unittest.IsolatedAsyncioTestCase):
         await self.fixture(incoming='<div class="message-out" data-id="true_old">DMS Stock.xlsx</div>')
         previous = await self.bot._outgoing_attachment_rows()
         with self.assertRaisesRegex(RuntimeError, 'new outgoing attachment'):
-            await self.bot._confirm_attachment(previous, 'DMS Stock.xlsx', False, timeout=0)
+            await self.bot._confirm_attachment(previous, 'DMS Stock.xlsx', timeout=0)
 
     async def test_missing_file_never_opens_attach_menu(self):
         await self.fixture()
@@ -329,33 +329,36 @@ class WhatsAppBrowserTests(unittest.IsolatedAsyncioTestCase):
         await self.add_modern('old-doc', 'DMS Stock.xlsx', 'right')
         previous = await self.bot._outgoing_attachment_rows()
         await self.add_modern('new-doc', 'DMS Stock\n.xlsx', 'right')
-        await self.bot._confirm_attachment(previous, 'DMS Stock.xlsx', False, timeout=0)
+        await self.bot._confirm_attachment(previous, 'DMS Stock.xlsx', timeout=0)
 
-    async def test_png_uses_media_input_and_confirms_outgoing_image(self):
-        await self.fixture()
+    async def test_png_uses_original_document_not_photo_or_sticker_input(self):
+        await self.upload_fixture()
         path = Path(self.temp.name) / 'snapshot.png'
         path.write_bytes(b'image upload fixture')
         await self.page.evaluate('''()=>{
-          window.imageUploads=0;
-          document.querySelector('#main footer').insertAdjacentHTML('beforeend',
-            '<button aria-label="Attach files" id="attach">+</button>');
-          document.querySelector('#attach').onclick=()=>{
-            document.body.insertAdjacentHTML('beforeend',
-              '<input type="file" id="doc" accept="*"><input type="file" id="image" accept="image/*,video/mp4">');
-            document.querySelector('#doc').onchange=()=>{throw Error('Wrong document input')};
-            document.querySelector('#image').onchange=()=>{
-              window.imageUploads++;
-              document.body.insertAdjacentHTML('beforeend','<div role="dialog" id="preview"><button aria-label="Send image" id="send-image">Send</button></div>');
-              document.querySelector('#send-image').onclick=()=>{
-                document.querySelector('#messages').insertAdjacentHTML('beforeend',
-                  '<div class="message-out" data-id="true_image"><img src="blob:fixture"></div>');
-                document.querySelector('#preview').remove();
-              };
-            };
-          };
+          document.body.insertAdjacentHTML('beforeend','<input type="file" id="sticker" accept="image/*">');
+          document.querySelector('#sticker').onchange=()=>{throw Error('Sticker input must not be used')};
         }''')
         await self.bot.send_file(path)
-        self.assertEqual(await self.page.evaluate('window.imageUploads'), 1)
+        self.assertEqual(await self.page.evaluate('window.uploaded'), ['snapshot.png'])
+        self.assertEqual(await self.page.locator('#sticker').evaluate('e=>e.files.length'), 0)
+        self.assertEqual(await self.page.locator('#wrong-media').evaluate('e=>e.files.length'), 0)
+        uploaded = await self.page.locator('#document-input').evaluate('async e=>Array.from(new Uint8Array(await e.files[0].arrayBuffer()))')
+        self.assertEqual(bytes(uploaded), path.read_bytes())
+
+    async def test_png_document_file_chooser_preserves_original_bytes(self):
+        await self.upload_fixture(chooser=True)
+        path = Path(self.temp.name) / 'Snapshot.png'
+        path.write_bytes(b'original image bytes')
+        await self.bot.send_file(path)
+        self.assertEqual(await self.page.evaluate('window.uploaded'), ['Snapshot.png'])
+        uploaded = await self.page.locator('input[type="file"]').evaluate('async e=>Array.from(new Uint8Array(await e.files[0].arrayBuffer()))')
+        self.assertEqual(bytes(uploaded), path.read_bytes())
+
+    async def test_sticker_image_cannot_confirm_document_upload(self):
+        await self.fixture(incoming='<div class="message-out" data-id="true_sticker"><img src="blob:sticker"></div>')
+        with self.assertRaisesRegex(RuntimeError, 'new outgoing attachment'):
+            await self.bot._confirm_attachment({}, 'Snapshot.png', timeout=0)
 
     async def test_modern_history_is_baselined_then_new_command_processed(self):
         await self.modern_fixture()
