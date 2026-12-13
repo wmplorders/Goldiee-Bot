@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Iterable
 
 from .command_router import recognized_command, run_command, uses_excel_attachment
+from .command_catalog import UNKNOWN_COMMAND, command_menu, command_text, find_command
 from .state import load_state, update_state
 
 
@@ -27,6 +28,8 @@ class WhatsAppEdge:
         self._missing_chat_reported = False
         self.startup_chat_opened = False
         self._last_message_scan = None
+        self._ready_announced = False
+        self._ready_error = None
 
     async def start(self):
         try:
@@ -214,15 +217,37 @@ class WhatsAppEdge:
         async with self.ui_lock:
             await self.page.wait_for_timeout(1500)
             await self._scan_open_chat(process_existing=False)
+            await self._announce_ready()
         print("WhatsApp command listener is running.", flush=True)
         while True:
             try:
                 async with self.ui_lock:
                     await self._scan_unread_chats()
                     await self._scan_open_chat(process_existing=False)
+                    await self._announce_ready()
             except Exception as exc:
                 print(f"WhatsApp scan error: {exc}")
             await asyncio.sleep(poll_seconds)
+
+    async def _announce_ready(self):
+        """Called only by the listener, never by login, diagnostics or one-off sends."""
+        group = self.config.get('whatsapp', {}).get('group_name', '').strip()
+        if self._ready_announced or not group:
+            return
+        try:
+            await self.open_chat(group)
+            await self._verify_chat(group)
+            if group not in self.initialized_chats:
+                await self._scan_open_chat(process_existing=False)
+            await self._send_to_chat_unlocked(group, command_menu(ready=True))
+        except Exception as exc:
+            error = str(exc)
+            if error != self._ready_error:
+                print(f'WhatsApp startup notice could not be sent: {error}. Will retry while listening.', flush=True)
+                self._ready_error = error
+            return
+        self._ready_announced = True
+        self._ready_error = None
 
     async def _scan_unread_chats(self):
         assert self.page
@@ -323,6 +348,17 @@ class WhatsAppEdge:
             for path in files:
                 self.recent_attachments[chat_name].append(path)
             text = await self._message_text(message)
+            text, addressed = command_text(text)
+            command = find_command(text)
+            # Help must not consume a pending reply, cancel a task, or clear attachments.
+            if command is not None and command.key == 'help':
+                await self._send_to_chat_unlocked(chat_name, command_menu())
+                self._mark_processed(message_id)
+                continue
+            if addressed and command is None:
+                await self._send_to_chat_unlocked(chat_name, UNKNOWN_COMMAND)
+                self._mark_processed(message_id)
+                continue
             from .sales_compare import has_pending
             scope = 'whatsapp:' + chat_name
             is_compare = text.strip().lower().startswith('compare ')

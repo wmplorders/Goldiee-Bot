@@ -8,17 +8,7 @@ from pathlib import Path
 from .attachment_rules import select_invoice_excels
 from .purchase_processor import build_summary, default_output_filename
 from .state import append_log
-
-
-DELIVERY_VOUCHER_COMMANDS = {
-    "delivery voucher",
-    "delivery vouchers",
-    "generate voucher",
-    "generate vouchers",
-    "generate delivery vouchers",
-    "generate challan",
-    "generate challans",
-}
+from .command_catalog import DELIVERY_VOUCHER_COMMANDS, UNKNOWN_COMMAND, command_menu, find_command
 
 
 @dataclass
@@ -28,24 +18,12 @@ class CommandResult:
 
 
 def recognized_command(text: str) -> bool:
-    normalized = " ".join(text.casefold().split())
-    return (
-        normalized == "purchase summary"
-        or normalized in DELIVERY_VOUCHER_COMMANDS
-        or normalized == "tally check"
-        or normalized == "stock status"
-        or normalized.startswith("stock goldiee mail ")
-        or normalized == "dms stock"
-        or normalized.startswith("unloading slip ")
-        or normalized.startswith("compare ")
-        or normalized.startswith("sales report ")
-        or normalized == "loading slip" or normalized.startswith("loading slip ")
-    )
+    return find_command(text) is not None
 
 
 def uses_excel_attachment(text: str) -> bool:
-    normalized = " ".join(text.casefold().split())
-    return normalized == "purchase summary" or normalized in DELIVERY_VOUCHER_COMMANDS
+    command = find_command(text)
+    return command is not None and command.key in {'purchase', 'delivery'}
 
 
 async def run_command(
@@ -58,44 +36,47 @@ async def run_command(
     sales_scope: str | None = None,
     loading_scope: str | None = None,
 ) -> CommandResult:
-    normalized = " ".join(text.casefold().split())
-    if normalized == 'loading slip' or normalized.startswith('loading slip ') or loading_scope is not None:
+    command = find_command(text)
+    key = command.key if command else None
+    if key == 'help':
+        return CommandResult(command_menu())
+    if key == 'loading' or loading_scope is not None:
         if not loading_scope:
             return CommandResult('Start Loading Slip from a WhatsApp chat or the web interface.')
         from .loading_slip import advance
         result = await asyncio.to_thread(advance, loading_scope, text, config)
         return CommandResult(result['message'], [Path(p) for p in result['files']])
-    if normalized.startswith('sales report ') or sales_scope is not None:
+    if key == 'sales' or sales_scope is not None:
         if not sales_scope:
             return CommandResult('Start Sales Report from a WhatsApp chat or the web interface.')
         from .sales_report import advance
         result = await asyncio.to_thread(advance, sales_scope, text, config, attachments)
         return CommandResult(result['message'], [Path(p) for p in result['files']])
-    if normalized.startswith('compare ') or comparison_scope is not None:
+    if key == 'compare' or comparison_scope is not None:
         if not comparison_scope:
             return CommandResult('Start this comparison from a WhatsApp chat or the web interface.')
         from .sales_compare import advance
         result = await asyncio.to_thread(advance, comparison_scope, text, config)
         return CommandResult(result['message'], [Path(p) for p in result['files']])
-    if normalized == "tally check":
+    if key == 'tally':
         return await asyncio.to_thread(_tally_check, config)
-    if normalized == "purchase summary":
+    if key == 'purchase':
         return await asyncio.to_thread(_purchase_summary, attachments, config, source)
-    if normalized in DELIVERY_VOUCHER_COMMANDS:
+    if key == 'delivery':
         return await asyncio.to_thread(_delivery_vouchers, attachments, config, source)
-    if normalized == "stock status":
+    if key == 'stock':
         return await asyncio.to_thread(_stock_status, config, source)
-    if normalized.startswith("stock goldiee mail "):
+    if key == 'stock_mail':
         return await asyncio.to_thread(_stock_goldiee_mail, text, config, source)
-    if normalized == "dms stock":
+    if key == 'dms':
         return await asyncio.to_thread(_dms_stock, config, source)
-    if normalized.startswith("unloading slip "):
+    if key == 'unloading':
         if undispatched_bills is None:
             from .undispatched import PROMPT
             return CommandResult(PROMPT)
         date_text = re.sub(r"^unloading\s+slip\s+", "", text.strip(), flags=re.IGNORECASE).strip()
         return await asyncio.to_thread(_unloading_slip, date_text, config, source, undispatched_bills)
-    return CommandResult("Command not recognized.")
+    return CommandResult(UNKNOWN_COMMAND)
 
 
 def _delivery_vouchers(attachments: list[Path], config: dict, source: str) -> CommandResult:

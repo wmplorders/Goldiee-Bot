@@ -5,6 +5,7 @@ Local bot for WhatsApp purchase commands, preparing purchase-summary Excel files
 ## Current Rules
 
 - WhatsApp commands:
+  - `help` / `menu`
   - `purchase summary`
   - `tally check`
   - `stock status`
@@ -51,6 +52,25 @@ Local bot for WhatsApp purchase commands, preparing purchase-summary Excel files
 `start_bot.bat` keeps one Edge window open, listens for commands in unread WhatsApp chats,
 replies in the same chat, and runs Gmail monitoring in the background. Gmail results are
 sent to the configured `Goldiee Automation` group.
+
+Once the listener has verified the configured group and baselined old messages, it
+sends `BOT IS READY` followed by the complete supported command menu. This happens
+once per listener startup, not on each poll or reconnection. Failed startup notices
+are logged and retried while the listener continues; login-only, diagnostics and
+one-off notification sessions do not send readiness announcements.
+
+Send `help` or `menu` in any supported chat to see the same menu, including syntax
+and examples. Help does not cancel a pending selection or clear invoice attachments.
+Known commands still work without a prefix. To explicitly address the bot, use
+`bot <command>`, `bot: <command>` or `/<command>`; unrecognised addressed messages
+receive a help hint. Ordinary group conversation remains unanswered, and existing
+task prompts continue to accept their normal replies.
+
+Public command definitions live in `src/command_catalog.py`. Their matching rules
+are shared with the router and their descriptions generate both menus. When adding
+a command, add its catalogue entry and implement its key in `src/command_router.py`;
+update command/workflow tests too. `compare stock` is not currently a wired command
+in this checkout and is intentionally not advertised as available.
 
 For `purchase summary`, attach the Excel to the command message or send the Excel shortly
 before the command in the same chat.

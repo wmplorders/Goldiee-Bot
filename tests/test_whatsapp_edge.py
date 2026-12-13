@@ -36,7 +36,7 @@ class WhatsAppBrowserTests(unittest.IsolatedAsyncioTestCase):
         <footer><span id="composer" contenteditable="true" role="textbox"
         style="display:block;min-height:30px">KEEP</span></footer></div>
         <script>window.sent=[];document.querySelector('#composer').addEventListener('keydown',e=>{{
-        if(e.key==='Enter'){{e.preventDefault();window.sent.push(e.target.textContent);e.target.textContent='';}}
+        if(e.key==='Enter'){{e.preventDefault();window.sent.push(e.target.innerText);e.target.textContent='';}}
         }});</script>''')
 
     async def test_current_chat_without_title_attribute_and_non_div_composer(self):
@@ -206,6 +206,47 @@ class WhatsAppBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.bot._message_id(node,'Group',19),first)
         copy=node.locator('[data-pre-plain-text]')
         self.assertEqual(await self.bot._message_id(copy,'Group',7),first)
+
+    async def test_help_keeps_pending_task_and_attachments(self):
+        from src.command_catalog import command_menu
+        await self.modern_fixture()
+        chat = 'Goldiee Automation'
+        self.bot.initialized_chats.add(chat)
+        self.bot.pending_unloading[chat] = 'unloading slip 13/12/26'
+        self.bot.recent_attachments[chat].append(Path('invoice.xlsx'))
+        await self.add_modern('help-command', 'help')
+        await self.add_modern('menu-command', 'MENU')
+        with patch('src.whatsapp_edge.run_command', new_callable=AsyncMock) as run:
+            await self.bot._scan_open_chat()
+            await self.bot._scan_open_chat()
+            run.assert_not_awaited()
+        self.assertEqual(await self.page.evaluate('window.sent'), [command_menu(), command_menu()])
+        self.assertEqual(self.bot.pending_unloading[chat], 'unloading slip 13/12/26')
+        self.assertEqual(list(self.bot.recent_attachments[chat]), [Path('invoice.xlsx')])
+
+    async def test_unknown_addressed_messages_reply_but_group_chatter_is_ignored(self):
+        from src.command_catalog import UNKNOWN_COMMAND
+        await self.modern_fixture()
+        self.bot.initialized_chats.add('Goldiee Automation')
+        await self.add_modern('ordinary', 'Stock arrived today')
+        await self.add_modern('addressed', 'bot tally chek')
+        await self.add_modern('slash', '/unknown')
+        await self.add_modern('self', 'bot unknown', 'right')
+        with patch('src.whatsapp_edge.run_command', new_callable=AsyncMock) as run:
+            await self.bot._scan_open_chat()
+            await self.bot._scan_open_chat()
+            run.assert_not_awaited()
+        self.assertEqual(await self.page.evaluate('window.sent'), [UNKNOWN_COMMAND, UNKNOWN_COMMAND])
+
+    async def test_addressed_known_command_routes_normally(self):
+        await self.modern_fixture()
+        self.bot.initialized_chats.add('Goldiee Automation')
+        await self.add_modern('addressed-known', 'BOT: tally check')
+        with patch('src.whatsapp_edge.run_command', new_callable=AsyncMock,
+                   return_value=CommandResult('Connected')) as run:
+            await self.bot._scan_open_chat()
+            self.assertEqual(run.call_args.args[0], 'tally check')
+        self.assertEqual(await self.page.evaluate('window.sent'), ['Connected'])
 
     async def test_modern_history_is_baselined_then_new_command_processed(self):
         await self.modern_fixture()
