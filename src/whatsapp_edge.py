@@ -26,6 +26,7 @@ class WhatsAppEdge:
         self.recent_attachments: dict[str, deque[Path]] = defaultdict(lambda: deque(maxlen=10))
         self._missing_chat_reported = False
         self.startup_chat_opened = False
+        self._last_message_scan = None
 
     async def start(self):
         try:
@@ -208,7 +209,12 @@ class WhatsAppEdge:
     async def listen_forever(self):
         assert self.page
         poll_seconds = int(self.config.get("whatsapp_poll_seconds", 5))
-        print("WhatsApp command listener is running.")
+        # Let restored history render and baseline it before advertising readiness.
+        # Commands sent after the ready line must not be mistaken for old history.
+        async with self.ui_lock:
+            await self.page.wait_for_timeout(1500)
+            await self._scan_open_chat(process_existing=False)
+        print("WhatsApp command listener is running.", flush=True)
         while True:
             try:
                 async with self.ui_lock:
@@ -241,6 +247,54 @@ class WhatsAppEdge:
             else:
                 break
 
+    async def _message_direction(self, message):
+        return await message.evaluate(r'''e => {
+          const root=e.closest('[data-testid^="conv-msg-"]')||e;
+          const id=root.getAttribute('data-id')||'';
+          if(id.startsWith('false_'))return {direction:'incoming',source:'native-id'};
+          if(id.startsWith('true_'))return {direction:'outgoing',source:'native-id'};
+          const legacy=root.closest('.message-in,.message-out')||root.querySelector('.message-in,.message-out');
+          if(legacy)return {direction:legacy.classList.contains('message-in')?'incoming':'outgoing',source:'legacy-class'};
+          const panel=root.closest('[data-testid="conversation-panel-messages"]')||root.closest('#main');
+          if(!panel||getComputedStyle(panel).direction==='rtl')return {direction:'unknown',source:'unavailable'};
+          const p=panel.getBoundingClientRect();
+          // New WhatsApp wrappers have opaque IDs and no incoming/outgoing classes.
+          // Only accept a clearly edge-aligned bubble in the visible LTR conversation.
+          // Full-width/centred/system rows are ambiguous and must never run commands.
+          for(const node of [root,...root.querySelectorAll('[data-testid="msg-container"],[data-pre-plain-text]')]){
+            const r=node.getBoundingClientRect();
+            if(!r.width||!r.height||r.width>p.width*.88)continue;
+            const left=r.left-p.left,right=p.right-r.right;
+            if(left < -3||right < -3)continue;
+            if(Math.min(left,right)<=Math.max(75,p.width*.15)&&Math.abs(left-right)>Math.max(30,p.width*.12)){
+              return {direction:left<right?'incoming':'outgoing',source:'bubble-alignment',
+                left:Math.round(left),right:Math.round(right),bubble_width:Math.round(r.width),panel_width:Math.round(p.width)};
+            }
+          }
+          return {direction:'unknown',source:'ambiguous-alignment'};
+        }''')
+
+    async def _incoming_messages(self):
+        modern = self.page.locator('#main [data-testid^="conv-msg-"]')
+        count = await modern.count()
+        if not count:
+            old = self.page.locator('.message-in')
+            return [old.nth(i) for i in range(max(0, await old.count()-30), await old.count())]
+        incoming, outgoing, unknown = [], 0, 0
+        for i in range(max(0,count-90),count):
+            message = modern.nth(i)
+            direction = (await self._message_direction(message))['direction']
+            if direction == 'incoming':
+                key = await message.get_attribute('data-testid')
+                incoming.append(self.page.locator(f'#main [data-testid={_css_string(key)}]').first)
+            elif direction == 'outgoing':outgoing += 1
+            else:unknown += 1
+        scan = (count,len(incoming),outgoing,unknown)
+        if scan != self._last_message_scan:
+            print(f'WhatsApp message scan: modern={count}, incoming={len(incoming)}, outgoing={outgoing}, unclassified={unknown}.',flush=True)
+            self._last_message_scan = scan
+        return incoming[-30:]
+
     async def _scan_open_chat(self, process_existing: bool = False):
         assert self.page
         chat_name = await self.current_chat_name()
@@ -250,17 +304,17 @@ class WhatsAppEdge:
                 self._missing_chat_reported = True
             return
         self._missing_chat_reported = False
-        incoming = self.page.locator(".message-in")
-        count = await incoming.count()
+        incoming = await self._incoming_messages()
+        count = len(incoming)
         if chat_name not in self.initialized_chats and not process_existing:
             for index in range(max(0, count - 30), count):
-                message = incoming.nth(index)
+                message = incoming[index]
                 self._mark_processed(await self._message_id(message, chat_name, index))
             self.initialized_chats.add(chat_name)
             return
         self.initialized_chats.add(chat_name)
         for index in range(max(0, count - 30), count):
-            message = incoming.nth(index)
+            message = incoming[index]
             message_id = await self._message_id(message, chat_name, index)
             if self._already_processed(message_id):
                 continue
@@ -362,6 +416,9 @@ class WhatsAppEdge:
             self._mark_processed(message_id)
 
     async def _message_id(self, message, chat_name: str, index: int) -> str:
+        modern = message.locator('xpath=ancestor-or-self::*[starts-with(@data-testid,"conv-msg-")][1]')
+        if await modern.count():
+            return chat_name + ':' + (await modern.first.get_attribute('data-testid'))
         message_id = await message.get_attribute("data-id")
         nested = message.locator("[data-id]").first
         if not message_id and await nested.count():

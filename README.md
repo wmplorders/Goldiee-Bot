@@ -64,6 +64,13 @@ be verified. Missing controls print structural diagnostics without chat contents
 Keep this bot's Edge profile separate from other bots, dismiss any lock/pop-up, and
 send a fresh `tally check` from another WhatsApp account after startup. Existing
 messages in an already-open chat are intentionally baselined rather than replayed.
+The listener baselines restored history before printing its ready message. It supports
+both legacy `.message-in` rows and newer `conv-msg-*` wrappers, with stable message IDs
+so scrolling or loading history does not replay commands. Native direction markers
+take precedence; otherwise only clearly left/right-aligned bubbles in an LTR chat
+are classified. Ambiguous, centred or hidden bubbles are ignored. For newer layouts,
+the terminal logs `WhatsApp message scan: modern=..., incoming=..., outgoing=...,
+unclassified=...`. If fresh commands still receive no reply, share these scan lines.
 
 Transient Gmail-to-WhatsApp delivery failures retry after the configured poll interval
 without stopping the WhatsApp listener. An email is labelled processed only after its

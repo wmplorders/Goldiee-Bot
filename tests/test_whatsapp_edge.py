@@ -166,6 +166,66 @@ class WhatsAppBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(Path(self.bot.config['paths']['state']).exists())
         self.assertEqual(await self.page.evaluate('window.sent'),[])
 
+    async def modern_fixture(self):
+        await self.fixture()
+        await self.page.add_style_tag(content='''#main{width:900px}#messages{width:900px}
+          .modern-row{width:100%;display:flex;box-sizing:border-box;padding:0 35px}
+          .left{justify-content:flex-start}.right{justify-content:flex-end}.centre{justify-content:center}
+          [data-testid="msg-container"]{display:inline-block;padding:8px;width:max-content;max-width:65%}''')
+
+    async def add_modern(self,key,value,alignment='left'):
+        await self.page.locator('#messages').evaluate('''(parent,args)=>{
+          const row=document.createElement('div');row.className='modern-row '+args.alignment;
+          row.setAttribute('data-testid','conv-msg-'+args.key);row.dataset.id=args.key;
+          const bubble=document.createElement('div');bubble.setAttribute('data-testid','msg-container');
+          const copy=document.createElement('div');copy.className='copyable-text';copy.dataset.prePlainText='[09:50] Sender:';
+          const text=document.createElement('span');text.className='selectable-text';text.textContent=args.value;
+          copy.append(text);bubble.append(copy);row.append(bubble);parent.append(row);
+        }''',dict(key=key,value=value,alignment=alignment))
+
+    async def test_modern_conv_wrappers_detect_command_ignore_own_and_centre(self):
+        await self.modern_fixture()
+        self.bot.initialized_chats.add('Goldiee Automation')
+        await self.add_modern('3EBincoming','tally check')
+        await self.add_modern('3EBoutgoing','tally check','right')
+        await self.add_modern('3EBsystem','tally check','centre')
+        self.assertEqual(await self.page.locator('.message-in').count(),0)
+        self.assertEqual(await self.page.locator('[data-id^="false_"]').count(),0)
+        with patch('src.whatsapp_edge.run_command',new_callable=AsyncMock,return_value=CommandResult('Connected')) as run:
+            await self.bot._scan_open_chat()
+            await self.bot._scan_open_chat()
+            run.assert_awaited_once()
+        self.assertEqual(await self.page.evaluate('window.sent'),['Connected'])
+
+    async def test_modern_identity_stays_stable_when_history_rows_shift(self):
+        await self.modern_fixture()
+        await self.add_modern('3EBstable','tally check')
+        node=self.page.locator('[data-testid="conv-msg-3EBstable"]')
+        first=await self.bot._message_id(node,'Group',0)
+        await self.page.locator('#messages').evaluate("e=>e.insertAdjacentHTML('afterbegin','<div>Earlier history loaded</div>')")
+        self.assertEqual(await self.bot._message_id(node,'Group',19),first)
+        copy=node.locator('[data-pre-plain-text]')
+        self.assertEqual(await self.bot._message_id(copy,'Group',7),first)
+
+    async def test_modern_history_is_baselined_then_new_command_processed(self):
+        await self.modern_fixture()
+        await self.add_modern('old','purchase summary')
+        with patch('src.whatsapp_edge.run_command',new_callable=AsyncMock,return_value=CommandResult('Ready')) as run:
+            await self.bot._scan_open_chat()
+            run.assert_not_awaited()
+            await self.add_modern('fresh','tally check')
+            await self.bot._scan_open_chat()
+            run.assert_awaited_once()
+
+    async def test_native_modern_direction_overrides_layout_and_hidden_is_unknown(self):
+        await self.modern_fixture()
+        await self.add_modern('a','tally check','right')
+        node=self.page.locator('[data-testid="conv-msg-a"]')
+        await node.evaluate("e=>e.dataset.id='false_native'")
+        self.assertEqual((await self.bot._message_direction(node))['direction'],'incoming')
+        await node.evaluate("e=>{e.dataset.id='opaque';e.style.display='none'}")
+        self.assertEqual((await self.bot._message_direction(node))['direction'],'unknown')
+
 
 class GmailDeliveryTests(unittest.TestCase):
     def test_diagnostic_text_shape(self):

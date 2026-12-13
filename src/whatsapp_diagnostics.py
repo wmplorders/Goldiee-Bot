@@ -63,7 +63,12 @@ async def capture(bot):
     structure['adapter_chat_matches_configured_group'] = name == expected
     structure['messages'] = []
     # Test both the adapter's selector and native message-ID wrappers without acting on either.
-    for selector in ('.message-in', '[data-id^="false_"]', '[data-pre-plain-text]'):
+    structure['adapter_incoming_count'] = len(await bot._incoming_messages())
+    structure['modern_directions'] = []
+    modern = bot.page.locator('#main [data-testid^="conv-msg-"]')
+    for i in range(max(0,await modern.count()-12),await modern.count()):
+        structure['modern_directions'].append(await bot._message_direction(modern.nth(i)))
+    for selector in ('#main [data-testid^="conv-msg-"]', '.message-in', '[data-id^="false_"]', '[data-pre-plain-text]'):
         messages = bot.page.locator(selector)
         for index in range(max(0, await messages.count() - 8), await messages.count()):
             node = messages.nth(index)
