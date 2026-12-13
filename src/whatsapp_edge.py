@@ -181,10 +181,21 @@ class WhatsAppEdge:
     async def send_message(self, text: str, attachments: Iterable[str | Path] = ()):
         assert self.page
         await self.wait_until_ready_or_qr()
+        destination = await self.current_chat_name()
         # Do not announce success before the files have appeared in the outgoing chat.
         for attachment in attachments:
             await self.send_file(attachment)
+            if Path(attachment).suffix.lower() == '.png':
+                try:
+                    hd = await self.send_photo(attachment)
+                    quality = 'HD selected' if hd else 'HD not offered; WhatsApp may compress this preview'
+                    text += f'\n\nInline photo: {quality}. The PNG document is the original-quality copy.'
+                except Exception as exc:
+                    print(f'WhatsApp inline photo could not be confirmed: {Path(attachment).name}: {exc}', flush=True)
+                    text += '\n\nInline photo could not be confirmed. Please open the original PNG document above.'
         if text:
+            if destination:
+                await self._verify_chat(destination)
             box = await self._visible(['#main footer [role="textbox"]', '#main footer [contenteditable="true"]',
                                        'footer [role="textbox"]', 'footer [contenteditable="true"]'])
             if box is None:
@@ -203,16 +214,7 @@ class WhatsAppEdge:
             raise WhatsAppDeliveryError('Cannot verify the attachment destination.')
         previous = await self._outgoing_attachment_rows()
         try:
-            attach = await self._visible([
-                '#main footer button[aria-label*="Attach" i]',
-                '#main footer [role="button"][aria-label*="Attach" i]',
-                '#main footer [title*="Attach" i]',
-                '#main footer [data-icon="plus"]', '#main footer [data-icon="plus-rounded"]',
-                '#main footer [data-icon="clip"]',
-            ])
-            if attach is None:
-                raise RuntimeError('Attachment button is unavailable.')
-            await attach.click()
+            await self._open_attachment_menu()
             # Reports must retain their original bytes and resolution. In particular,
             # image/* can be a sticker input, not the Photos & Videos picker.
             file_input = await self._attachment_input()
@@ -244,6 +246,94 @@ class WhatsAppEdge:
                 f'WhatsApp attachment delivery could not be confirmed for {path.name}. '
                 f'The file remains available in the web portal / generated files. Details: {exc}'
             ) from exc
+
+    async def _open_attachment_menu(self):
+        attach = await self._visible([
+            '#main footer button[aria-label*="Attach" i]',
+            '#main footer [role="button"][aria-label*="Attach" i]',
+            '#main footer [title*="Attach" i]',
+            '#main footer [data-icon="plus"]', '#main footer [data-icon="plus-rounded"]',
+            '#main footer [data-icon="clip"]',
+        ])
+        if attach is None:
+            raise RuntimeError('Attachment button is unavailable.')
+        await attach.click()
+
+    async def send_photo(self, path: str | Path):
+        """Send a preview through the explicit Photos & Videos picker, never image/* discovery."""
+        path = Path(path).resolve()
+        if not path.is_file():
+            raise WhatsAppDeliveryError(f'Photo file is missing: {path.name}.')
+        chat = await self.current_chat_name()
+        if not chat:
+            raise WhatsAppDeliveryError('Cannot verify the photo destination.')
+        previous = await self._outgoing_attachment_rows()
+        try:
+            await self._open_attachment_menu()
+            menu = self.page.get_by_text(re.compile(r'^Photos?\s*(?:&|and)\s*videos?$', re.I), exact=True)
+            await menu.first.wait_for(state='visible', timeout=8000)
+            visible = [menu.nth(i) for i in range(await menu.count()) if await menu.nth(i).is_visible()]
+            if len(visible) != 1:
+                raise RuntimeError('Photos & Videos menu is missing or ambiguous; no image input was guessed.')
+            async with self.page.expect_file_chooser(timeout=10000) as chooser:
+                await visible[0].click()
+            await (await chooser.value).set_files(str(path))
+            await self._attachment_send_control()  # Wait for the photo preview before inspecting HD.
+            hd = await self._select_photo_hd()
+            send = await self._attachment_send_control()
+            await self._verify_chat(chat)
+            await send.click()
+            await self._confirm_photo(previous)
+            print(f'WhatsApp inline photo queued: {path.name}; HD selected={hd}', flush=True)
+            return hd
+        except Exception:
+            try:
+                await self.page.keyboard.press('Escape')
+            except Exception:
+                pass
+            raise
+
+    async def _select_photo_hd(self):
+        control = await self._visible([
+            'button[aria-label="HD" i]', '[role="button"][aria-label="HD" i]',
+            'button[aria-label*="quality" i]', '[role="button"][aria-label*="quality" i]',
+            'button[title="HD" i]', '[role="button"][title="HD" i]',
+            'button[title*="quality" i]', '[role="button"][title*="quality" i]',
+        ])
+        if control is None:
+            return False
+        if await control.get_attribute('aria-pressed') == 'true':
+            return True
+        await control.click()
+        options = self.page.get_by_text(re.compile(r'^HD quality\b', re.I))
+        await options.first.wait_for(state='visible', timeout=5000)
+        visible = [options.nth(i) for i in range(await options.count()) if await options.nth(i).is_visible()]
+        if len(visible) != 1:
+            raise RuntimeError('Cannot uniquely select HD quality.')
+        await visible[0].click()
+        done = self.page.get_by_role('button', name=re.compile(r'^Done$', re.I))
+        if await done.count() == 1 and await done.is_visible():
+            await done.click()
+        elif await visible[0].is_visible():
+            raise RuntimeError('HD settings could not be confirmed; preview not sent.')
+        return True
+
+    async def _confirm_photo(self, previous, timeout=30000):
+        deadline = asyncio.get_running_loop().time() + timeout / 1000
+        while True:
+            for key, row in (await self._outgoing_attachment_rows()).items():
+                if key in previous:
+                    continue
+                sticker = row.locator('[data-testid*="sticker" i], img[alt*="sticker" i]')
+                if await sticker.count():
+                    raise RuntimeError('WhatsApp produced a sticker instead of a photo.')
+                if await row.locator('img[src^="blob:"], img[src^="https:"], canvas').count():
+                    if await row.locator('[data-icon="msg-error"], [data-icon="alert-error"]').count():
+                        raise RuntimeError('WhatsApp marked the photo as failed.')
+                    return
+            if asyncio.get_running_loop().time() >= deadline:
+                raise RuntimeError('No new outgoing photo appeared in the chat.')
+            await self.page.wait_for_timeout(250)
 
     async def _attachment_input(self):
         # File inputs are intentionally hidden. Select by accepted type, never DOM order.

@@ -360,6 +360,96 @@ class WhatsAppBrowserTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, 'new outgoing attachment'):
             await self.bot._confirm_attachment({}, 'Snapshot.png', timeout=0)
 
+    async def photo_fixture(self, hd=False):
+        await self.fixture()
+        path = Path(self.temp.name) / 'Sales Snapshot.png'
+        path.write_bytes(b'photo fixture')
+        await self.page.evaluate('''hd=>{
+          window.photoUploads=0;window.hdChosen=false;
+          document.querySelector('#main footer').insertAdjacentHTML('beforeend',
+            '<button aria-label="Attach files" id="attach">+</button>');
+          document.body.insertAdjacentHTML('beforeend','<input type="file" accept="image/*" id="sticker-input">');
+          document.querySelector('#attach').onclick=()=>{
+            document.body.insertAdjacentHTML('beforeend','<button id="photos">Photos &amp; videos</button><button>Sticker</button>');
+            document.querySelector('#photos').onclick=()=>{
+              const input=document.createElement('input');input.type='file';input.id='photo-input';
+              input.accept='image/*,video/mp4';input.style.display='none';document.body.append(input);
+              input.onchange=()=>{
+                window.photoUploads++;
+                document.body.insertAdjacentHTML('beforeend','<div role="dialog" id="preview"><button aria-label="Send photo" id="send-photo">Send</button></div>');
+                if(hd){
+                  document.querySelector('#preview').insertAdjacentHTML('beforeend','<button aria-label="HD" id="hd">HD</button>');
+                  document.querySelector('#hd').onclick=()=>{
+                    document.body.insertAdjacentHTML('beforeend','<div role="dialog" id="quality"><label id="hd-option">HD quality</label><button id="done">Done</button></div>');
+                    document.querySelector('#hd-option').onclick=()=>window.hdPending=true;
+                    document.querySelector('#done').onclick=()=>{window.hdChosen=window.hdPending;document.querySelector('#quality').remove();};
+                  };
+                }
+                document.querySelector('#send-photo').onclick=()=>{
+                  document.querySelector('#messages').insertAdjacentHTML('beforeend',
+                    '<div class="message-out" data-id="true_photo"><img src="blob:fixture" alt="Photo"></div>');
+                  document.querySelector('#preview').remove();
+                };
+              };
+              input.click();
+            };
+          };
+        }''', hd)
+        return path
+
+    async def test_explicit_photo_picker_selects_hd_and_never_sticker(self):
+        path = await self.photo_fixture(hd=True)
+        self.assertTrue(await self.bot.send_photo(path))
+        self.assertTrue(await self.page.evaluate('window.hdChosen'))
+        self.assertEqual(await self.page.evaluate('window.photoUploads'), 1)
+        self.assertEqual(await self.page.locator('#sticker-input').evaluate('e=>e.files.length'), 0)
+
+    async def test_explicit_photo_picker_reports_when_hd_is_not_available(self):
+        path = await self.photo_fixture()
+        self.assertFalse(await self.bot.send_photo(path))
+        self.assertEqual(await self.page.evaluate('window.photoUploads'), 1)
+
+    async def test_old_photo_and_sticker_are_not_successful_new_photos(self):
+        await self.fixture(incoming='<div class="message-out" data-id="true_oldphoto"><img src="blob:fixture" alt="Photo"></div>')
+        previous = await self.bot._outgoing_attachment_rows()
+        with self.assertRaisesRegex(RuntimeError, 'No new outgoing photo'):
+            await self.bot._confirm_photo(previous, timeout=0)
+        await self.page.locator('#messages').evaluate('''e=>e.insertAdjacentHTML('beforeend',
+          '<div class="message-out" data-id="true_sticker"><img src="blob:sticker" alt="Sticker"></div>')''')
+        with self.assertRaisesRegex(RuntimeError, 'sticker instead of a photo'):
+            await self.bot._confirm_photo(previous, timeout=0)
+
+    async def test_png_document_is_sent_before_optional_inline_preview(self):
+        await self.fixture()
+        calls = []
+        async def document(path): calls.append(('document', path))
+        async def photo(path): calls.append(('photo', path)); return True
+        with patch.object(self.bot, 'send_file', side_effect=document), patch.object(self.bot, 'send_photo', side_effect=photo):
+            await self.bot.send_message('Report created.', ['Snapshot.png'])
+        self.assertEqual(calls, [('document', 'Snapshot.png'), ('photo', 'Snapshot.png')])
+        self.assertIn('HD selected', (await self.page.evaluate('window.sent'))[0])
+
+    async def test_optional_photo_failure_keeps_original_and_reports_warning(self):
+        await self.fixture()
+        with patch.object(self.bot, 'send_file', new_callable=AsyncMock) as document, patch.object(
+            self.bot, 'send_photo', new_callable=AsyncMock, side_effect=RuntimeError('Photo menu missing')
+        ):
+            await self.bot.send_message('Report created.', ['Snapshot.png'])
+            document.assert_awaited_once_with('Snapshot.png')
+        self.assertIn('Inline photo could not be confirmed', (await self.page.evaluate('window.sent'))[0])
+
+    async def test_changed_chat_during_photo_does_not_receive_report_summary(self):
+        await self.fixture()
+        async def photo(path):
+            await self.page.locator('#chat-title').evaluate("e=>e.textContent='Another chat'")
+            return True
+        original_verify = self.bot._verify_chat
+        self.bot._verify_chat = lambda name: original_verify(name, timeout=0)
+        with patch.object(self.bot, 'send_file', new_callable=AsyncMock), patch.object(self.bot, 'send_photo', side_effect=photo):
+            with self.assertRaisesRegex(RuntimeError, 'verify the selected'):
+                await self.bot.send_message('Report created.', ['Snapshot.png'])
+        self.assertEqual(await self.page.evaluate('window.sent'), [])
+
     async def test_modern_history_is_baselined_then_new_command_processed(self):
         await self.modern_fixture()
         await self.add_modern('old','purchase summary')
