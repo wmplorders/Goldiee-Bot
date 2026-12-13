@@ -10,10 +10,36 @@ from typing import Any
 
 from .attachment_rules import select_invoice_excels, select_pdfs
 from .purchase_processor import build_summary, default_output_filename
-from .state import append_log, load_state, save_state
+from .state import append_log, load_state, update_state
 
 
 SCOPES = ["https://www.googleapis.com/auth/gmail.modify"]
+
+
+def _remember(path, key, ids):
+    def merge(state):
+        state[key] = sorted(set(state.get(key, [])) | set(ids))
+    update_state(path, merge)
+
+
+def _message_refs(service, query):
+    # Snapshot pagination before adding labels, which would otherwise move page boundaries.
+    refs, seen, tokens = [], set(), set()
+    token = None
+    while True:
+        kwargs = dict(userId='me', q=query, maxResults=100)
+        if token:
+            kwargs['pageToken'] = token
+        response = service.users().messages().list(**kwargs).execute()
+        for ref in response.get('messages', []):
+            if ref['id'] not in seen:
+                refs.append(ref); seen.add(ref['id'])
+        token = response.get('nextPageToken')
+        if not token:
+            return refs
+        if token in tokens:
+            raise RuntimeError('Gmail returned a repeated page token; retry the scan.')
+        tokens.add(token)
 
 
 def get_gmail_service(project_root: Path):
@@ -65,13 +91,19 @@ def process_new_messages(service, label_id: str, config: dict[str, Any], send_to
     skipped = set(state.get("skipped_message_ids", []))
 
     start_date = datetime.strptime(config["gmail"]["start_date"], "%Y-%m-%d").date()
+    age_limit = int(config['gmail']['max_email_age_days'])
+    if age_limit <= 0:
+        raise ValueError('max_email_age_days must be positive.')
+    # Include a boundary day for Gmail's date-search timezone; the calendar-age check
+    # below is still authoritative. Never sweep months of historical mail at startup.
+    search_start = max(start_date, date.today() - timedelta(days=age_limit))
     query = (
         f'from:{config["gmail"]["sender"]} '
-        f'after:{start_date.strftime("%Y/%m/%d")} '
+        f'after:{search_start.strftime("%Y/%m/%d")} '
         f'-label:"{config["gmail"]["processed_label"]}"'
     )
-    response = service.users().messages().list(userId="me", q=query, maxResults=25).execute()
-    messages = response.get("messages", [])
+    messages = _message_refs(service, query)
+    old_messages = []
 
     for message_ref in messages:
         message_id = message_ref["id"]
@@ -83,10 +115,9 @@ def process_new_messages(service, label_id: str, config: dict[str, Any], send_to
         email_date = metadata["date"].date()
         age_days = (date.today() - email_date).days
 
-        if age_days >= int(config["gmail"]["max_email_age_days"]):
+        if age_days >= age_limit:
             note = f"Found email dated {email_date.isoformat()}, not processed because it is {age_days} days old."
-            send_to_whatsapp(note, attachments=[])
-            append_log(config["paths"]["processing_log"], {
+            old_messages.append({
                 "status": "skipped_old_email",
                 "source": "gmail",
                 "message_id": message_id,
@@ -95,7 +126,6 @@ def process_new_messages(service, label_id: str, config: dict[str, Any], send_to
                 "subject": metadata["subject"],
                 "note": note,
             })
-            skipped.add(message_id)
             continue
 
         attachment_paths = _download_attachments(service, message_id, message, Path(config["paths"]["downloads"]))
@@ -146,10 +176,20 @@ def process_new_messages(service, label_id: str, config: dict[str, Any], send_to
             body={"addLabelIds": [label_id]},
         ).execute()
         processed.add(message_id)
+        _remember(state_path, 'processed_message_ids', [message_id])
 
-    state["processed_message_ids"] = sorted(processed)
-    state["skipped_message_ids"] = sorted(skipped)
-    save_state(state_path, state)
+    if old_messages:
+        if len(old_messages) == 1:
+            notice = old_messages[0]['note']
+        else:
+            dates = sorted({r['email_date'][:10] for r in old_messages})
+            notice = (f"Found {len(old_messages)} old emails, not processed because they are {age_limit} days or older. "
+                      + 'Dates: ' + ', '.join(dates[:10]) + (f' and {len(dates)-10} more dates.' if len(dates)>10 else '.'))
+        # One notification per scan, after eligible new invoices have been handled.
+        send_to_whatsapp(notice, attachments=[])
+        _remember(state_path, 'skipped_message_ids', [r['message_id'] for r in old_messages])
+        for row in old_messages:
+            append_log(config['paths']['processing_log'], row)
 
 
 def _message_metadata(message: dict[str, Any]) -> dict[str, Any]:

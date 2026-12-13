@@ -70,6 +70,13 @@ notification/files have been sent. A partially successful delivery can be repeat
 retry; this is not an exactly-once messaging guarantee. Gmail authorization errors
 still require attention and are logged separately.
 
+Automatic Gmail scans use the recent age-eligibility window, not the entire historical
+`start_date` backlog. The configured start date remains a lower bound. Any older emails
+returned at the boundary are skipped; one grouped notice is sent after eligible invoices,
+and successful skips/deliveries are persisted immediately. All Gmail result pages are
+collected before labels are changed. Shared Gmail/WhatsApp state uses locked, atomic
+updates so one worker cannot overwrite the other's processed-message IDs.
+
 For persistent silent-command failures, stop this bot's listener and close only its
 Edge window, then run `.\.venv\Scripts\python.exe -m src.whatsapp_diagnostics`.
 Open the intended chat and send a fresh `tally check` from another account while it

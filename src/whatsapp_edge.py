@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Iterable
 
 from .command_router import recognized_command, run_command, uses_excel_attachment
-from .state import load_state, save_state
+from .state import load_state, update_state
 
 
 class WhatsAppDeliveryError(RuntimeError):
@@ -384,12 +384,12 @@ class WhatsAppEdge:
         return message_id in state.get("processed_whatsapp_message_ids", [])
 
     def _mark_processed(self, message_id: str):
-        state = load_state(self.config["paths"]["state"])
-        ids = state.setdefault("processed_whatsapp_message_ids", [])
-        if message_id not in ids:
-            ids.append(message_id)
-            state["processed_whatsapp_message_ids"] = ids[-2000:]
-            save_state(self.config["paths"]["state"], state)
+        def mark(state):
+            ids = state.setdefault("processed_whatsapp_message_ids", [])
+            if message_id not in ids:
+                ids.append(message_id)
+                state["processed_whatsapp_message_ids"] = ids[-2000:]
+        update_state(self.config["paths"]["state"], mark)
 
     async def close(self):
         if self.context:
